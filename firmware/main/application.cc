@@ -150,6 +150,7 @@ void Application::Initialize() {
                 }
                 vad_gate_stream_open_ = false;
                 vad_gate_open_gen_ = 0;
+                Board::GetInstance().OnVadGateStateChanged(false, true);
             }
         });
     };
@@ -303,10 +304,12 @@ void Application::Run() {
                             protocol_->SendAbortListening();
                             vad_gate_stream_open_ = false;
                             vad_gate_open_gen_ = 0;
+                            Board::GetInstance().OnVadGateStateChanged(false, true);
                         }
                         protocol_->SendStartListening(kListeningModeVadGate);
                         vad_gate_stream_open_ = true;
                         vad_gate_open_gen_ = packet->vad_gate_generation;
+                        Board::GetInstance().OnVadGateStateChanged(true, false);
                     } else {
                         audio_service_.FailCloseVadGate(true);
                         if (vad_gate_stream_open_) {
@@ -315,6 +318,7 @@ void Application::Run() {
                             }
                             vad_gate_stream_open_ = false;
                             vad_gate_open_gen_ = 0;
+                            Board::GetInstance().OnVadGateStateChanged(false, true);
                         }
                     }
                     continue;
@@ -327,6 +331,7 @@ void Application::Run() {
                         }
                         vad_gate_stream_open_ = false;
                         vad_gate_open_gen_ = 0;
+                        Board::GetInstance().OnVadGateStateChanged(false, false);
                     }
                     continue;
                 }
@@ -344,6 +349,7 @@ void Application::Run() {
                             }
                             vad_gate_stream_open_ = false;
                             vad_gate_open_gen_ = 0;
+                            Board::GetInstance().OnVadGateStateChanged(false, true);
                         }
                     }
                     break;
@@ -1157,6 +1163,7 @@ void Application::HandleStateChangedEvent() {
     auto display = board.GetDisplay();
     auto led = board.GetLed();
     led->OnStateChanged();
+    board.OnDeviceStateChanged(old_state, new_state);
     
     switch (new_state) {
         case kDeviceStateUnknown:
@@ -1297,6 +1304,7 @@ void Application::AbortVadGateCapture(bool send_abort) {
         }
         vad_gate_stream_open_ = false;
         vad_gate_open_gen_ = 0;
+        Board::GetInstance().OnVadGateStateChanged(false, true);
     }
 }
 

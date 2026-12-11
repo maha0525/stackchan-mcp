@@ -13,6 +13,7 @@
 #include "backlight.h"
 #include "camera.h"
 #include "assets.h"
+#include "device_state.h"
 
 /**
  * Network events for unified callback
@@ -88,6 +89,17 @@ public:
     // override these to drive lip-sync animation while TTS audio is playing.
     virtual void OnTtsStart() {}
     virtual void OnTtsStop() {}
+
+    // Device state and passive VAD-gate capture hooks for board-level
+    // visual indicators. Default no-ops so non-stackchan boards are unaffected.
+    virtual void OnDeviceStateChanged(DeviceState old_state, DeviceState new_state) {
+        (void)old_state;
+        (void)new_state;
+    }
+    virtual void OnVadGateStateChanged(bool capturing, bool aborted) {
+        (void)capturing;
+        (void)aborted;
+    }
 
     // User-initiated activity hook. The default is intentionally a no-op so
     // boards without an independent screen-idle policy keep their existing
