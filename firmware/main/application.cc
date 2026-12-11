@@ -64,9 +64,25 @@ Application::Application() {
         .skip_unhandled_events = true
     };
     esp_timer_create(&clock_timer_args, &clock_timer_handle_);
+
+    esp_timer_create_args_t vad_gate_timer_args = {
+        .callback = [](void* arg) {
+            Application* app = (Application*)arg;
+            xEventGroupSetBits(app->event_group_, MAIN_EVENT_VAD_GATE_TICK);
+        },
+        .arg = this,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "vad_gate_resume",
+        .skip_unhandled_events = true
+    };
+    esp_timer_create(&vad_gate_timer_args, &vad_gate_resume_timer_);
 }
 
 Application::~Application() {
+    if (vad_gate_resume_timer_ != nullptr) {
+        esp_timer_stop(vad_gate_resume_timer_);
+        esp_timer_delete(vad_gate_resume_timer_);
+    }
     if (clock_timer_handle_ != nullptr) {
         esp_timer_stop(clock_timer_handle_);
         esp_timer_delete(clock_timer_handle_);
@@ -88,9 +104,31 @@ void Application::Initialize() {
     // Print board name/version info
     display->SetChatMessage("system", SystemInfo::GetUserAgent().c_str());
 
+    // Load persisted wake mode from NVS (default: wakenet for backward compatibility).
+    {
+        Settings wake_settings("wake", false);
+        std::string mode_str = wake_settings.GetString("mode", "wakenet");
+        WakeMode parsed = WakeMode::kWakeNet;
+        if (ParseWakeMode(mode_str, &parsed)) {
+            wake_mode_.store(parsed, std::memory_order_release);
+        } else {
+            ESP_LOGW(TAG, "Unknown persisted wake mode '%s'; falling back to wakenet", mode_str.c_str());
+            wake_mode_.store(WakeMode::kWakeNet, std::memory_order_release);
+        }
+        int saved_silence_ms = ClampVadSilenceTimeoutMs(
+            wake_settings.GetInt("silence_ms", kVadGateDefaultSilenceTimeoutMs));
+        int saved_max_cap_ms = ClampVadMaxCaptureMs(
+            wake_settings.GetInt("max_cap_ms", kVadGateDefaultMaxCaptureMs));
+        vad_silence_timeout_ms_.store(saved_silence_ms, std::memory_order_release);
+        vad_max_capture_ms_.store(saved_max_cap_ms, std::memory_order_release);
+        ESP_LOGI(TAG, "Wake mode initialized: %s (vad_silence_ms=%d, vad_max_cap_ms=%d)",
+                 WakeModeToString(GetWakeMode()), saved_silence_ms, saved_max_cap_ms);
+    }
+
     // Setup the audio service
     auto codec = board.GetAudioCodec();
     audio_service_.Initialize(codec);
+    audio_service_.SetVadGateTimingMs(GetVadSilenceTimeoutMs(), GetVadMaxCaptureMs());
     audio_service_.Start();
 
     AudioServiceCallbacks callbacks;
@@ -103,6 +141,17 @@ void Application::Initialize() {
     };
     callbacks.on_vad_change = [this](bool speaking) {
         xEventGroupSetBits(event_group_, MAIN_EVENT_VAD_CHANGE);
+    };
+    callbacks.on_vad_gate_abort = [this](uint32_t aborted_gen) {
+        Schedule([this, aborted_gen]() {
+            if (vad_gate_stream_open_ && vad_gate_open_gen_ == aborted_gen) {
+                if (protocol_ && protocol_->IsTransportConnected()) {
+                    protocol_->SendAbortListening();
+                }
+                vad_gate_stream_open_ = false;
+                vad_gate_open_gen_ = 0;
+            }
+        });
     };
     audio_service_.SetCallbacks(callbacks);
 
@@ -200,7 +249,8 @@ void Application::Run() {
         MAIN_EVENT_START_LISTENING |
         MAIN_EVENT_STOP_LISTENING |
         MAIN_EVENT_ACTIVATION_DONE |
-        MAIN_EVENT_STATE_CHANGED;
+        MAIN_EVENT_STATE_CHANGED |
+        MAIN_EVENT_VAD_GATE_TICK;
 
     while (true) {
         auto bits = xEventGroupWaitBits(event_group_, ALL_EVENTS, pdTRUE, pdFALSE, portMAX_DELAY);
@@ -240,10 +290,69 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_SEND_AUDIO) {
             while (auto packet = audio_service_.PopPacketFromSendQueue()) {
-                if (protocol_ && !protocol_->SendAudio(std::move(packet))) {
+                if (!protocol_) {
+                    break;
+                }
+                if (packet->kind == AudioPacketKind::kVadGateStart) {
+                    if (GetDeviceState() == kDeviceStateIdle &&
+                        GetWakeMode() == WakeMode::kVadGate &&
+                        protocol_->IsTransportConnected()) {
+                        // Close any stale stream from a prior generation whose
+                        // scheduled abort has not run yet before starting a new one.
+                        if (vad_gate_stream_open_) {
+                            protocol_->SendAbortListening();
+                            vad_gate_stream_open_ = false;
+                            vad_gate_open_gen_ = 0;
+                        }
+                        protocol_->SendStartListening(kListeningModeVadGate);
+                        vad_gate_stream_open_ = true;
+                        vad_gate_open_gen_ = packet->vad_gate_generation;
+                    } else {
+                        audio_service_.FailCloseVadGate(true);
+                        if (vad_gate_stream_open_) {
+                            if (protocol_->IsTransportConnected()) {
+                                protocol_->SendAbortListening();
+                            }
+                            vad_gate_stream_open_ = false;
+                            vad_gate_open_gen_ = 0;
+                        }
+                    }
+                    continue;
+                }
+                if (packet->kind == AudioPacketKind::kVadGateStop) {
+                    if (vad_gate_stream_open_ &&
+                        packet->vad_gate_generation == vad_gate_open_gen_) {
+                        if (protocol_->IsTransportConnected()) {
+                            protocol_->SendStopListening();
+                        }
+                        vad_gate_stream_open_ = false;
+                        vad_gate_open_gen_ = 0;
+                    }
+                    continue;
+                }
+                uint32_t vg_gen = packet->vad_gate_generation;
+                if (vg_gen != 0 &&
+                    (!vad_gate_stream_open_ || vg_gen != vad_gate_open_gen_)) {
+                    continue;
+                }
+                if (!protocol_->SendAudio(std::move(packet))) {
+                    if (vg_gen != 0) {
+                        audio_service_.FailCloseVadGate(true);
+                        if (vad_gate_stream_open_) {
+                            if (protocol_->IsTransportConnected()) {
+                                protocol_->SendAbortListening();
+                            }
+                            vad_gate_stream_open_ = false;
+                            vad_gate_open_gen_ = 0;
+                        }
+                    }
                     break;
                 }
             }
+        }
+
+        if (bits & MAIN_EVENT_VAD_GATE_TICK) {
+            HandleVadGateTickEvent();
         }
 
         if (bits & MAIN_EVENT_WAKE_WORD_DETECTED) {
@@ -305,6 +414,8 @@ void Application::HandleNetworkConnectedEvent() {
 }
 
 void Application::HandleNetworkDisconnectedEvent() {
+    AbortVadGateCapture(false);
+    UpdateVadGateTriggerState();
     // Close current conversation when network disconnected
     auto state = GetDeviceState();
     if (state == kDeviceStateConnecting || state == kDeviceStateListening || state == kDeviceStateSpeaking) {
@@ -503,6 +614,16 @@ void Application::InitializeProtocol() {
 
     protocol_->OnConnected([this]() {
         DismissAlert();
+        Schedule([this]() {
+            UpdateVadGateTriggerState();
+        });
+    });
+
+    protocol_->OnDisconnected([this]() {
+        Schedule([this]() {
+            AbortVadGateCapture(false);
+            UpdateVadGateTriggerState();
+        });
     });
 
     protocol_->OnNetworkError([this](const std::string& message) {
@@ -1027,7 +1148,9 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word, uint32_t 
 }
 
 void Application::HandleStateChangedEvent() {
+    DeviceState old_state = prev_state_;
     DeviceState new_state = state_machine_.GetState();
+    prev_state_ = new_state;
     clock_ticks_ = 0;
 
     auto& board = Board::GetInstance();
@@ -1038,20 +1161,27 @@ void Application::HandleStateChangedEvent() {
     switch (new_state) {
         case kDeviceStateUnknown:
         case kDeviceStateIdle:
+            StopVadGateResumeTimer();
+            AbortVadGateCapture(true);
             display->SetStatus(Lang::Strings::STANDBY);
             display->ClearChatMessages();  // Clear messages first
             display->SetEmotion("neutral"); // Then set emotion (wechat mode checks child count)
             audio_service_.EnableRawCapture(false);
-            audio_service_.EnableVoiceProcessing(false);
             listening_profile_ = ListeningProfileAfterStop(listening_profile_);
-            audio_service_.EnableWakeWordDetection(true);
+            ReconcileIdleWakeMode(old_state == kDeviceStateListening);
             break;
         case kDeviceStateConnecting:
+            StopVadGateResumeTimer();
+            AbortVadGateCapture(true);
+            UpdateVadGateTriggerState();
             display->SetStatus(Lang::Strings::CONNECTING);
             display->SetEmotion("neutral");
             display->SetChatMessage("system", "");
             break;
         case kDeviceStateListening: {
+            StopVadGateResumeTimer();
+            AbortVadGateCapture(true);
+            UpdateVadGateTriggerState();
             display->SetStatus(Lang::Strings::LISTENING);
             display->SetEmotion("neutral");
 
@@ -1059,8 +1189,8 @@ void Application::HandleStateChangedEvent() {
             bool is_raw_profile = listening_profile_ == kListeningProfileRaw;
             bool is_listening_source_running = is_raw_profile
                 ? audio_service_.IsRawCaptureRunning()
-                : audio_service_.IsAudioProcessorRunning();
-            if (play_popup_on_listening_ || !is_listening_source_running) {
+                : (audio_service_.IsAudioProcessorRunning() && !audio_service_.IsVadGateMode());
+            if (old_state != kDeviceStateListening || play_popup_on_listening_ || !is_listening_source_running) {
                 // For auto mode, wait for playback queue to be empty before enabling mic capture
                 // This prevents audio truncation when STOP arrives late due to network jitter
                 if (listening_mode_ == kListeningModeAutoStop) {
@@ -1080,7 +1210,8 @@ void Application::HandleStateChangedEvent() {
 
 #ifdef CONFIG_WAKE_WORD_DETECTION_IN_LISTENING
             // Enable wake word detection in listening mode (configured via Kconfig)
-            audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
+            audio_service_.EnableWakeWordDetection(
+                GetWakeMode() == WakeMode::kWakeNet && audio_service_.IsAfeWakeWord());
 #else
             // Disable wake word detection in listening mode
             audio_service_.EnableWakeWordDetection(false);
@@ -1094,6 +1225,9 @@ void Application::HandleStateChangedEvent() {
             break;
         }
         case kDeviceStateSpeaking:
+            StopVadGateResumeTimer();
+            AbortVadGateCapture(true);
+            UpdateVadGateTriggerState();
             display->SetStatus(Lang::Strings::SPEAKING);
 
             if (listening_profile_ == kListeningProfileRaw) {
@@ -1101,13 +1235,17 @@ void Application::HandleStateChangedEvent() {
             }
             if (listening_mode_ != kListeningModeRealtime) {
                 audio_service_.EnableVoiceProcessing(false);
-                // Only AFE wake word can be detected in speaking mode
-                audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
+                // Only AFE wake word can be detected in speaking mode (when wake_mode == wakenet)
+                audio_service_.EnableWakeWordDetection(
+                    GetWakeMode() == WakeMode::kWakeNet && audio_service_.IsAfeWakeWord());
             }
             listening_profile_ = ListeningProfileAfterStop(listening_profile_);
             audio_service_.ResetDecoder();
             break;
         case kDeviceStateWifiConfiguring:
+            StopVadGateResumeTimer();
+            AbortVadGateCapture(false);
+            UpdateVadGateTriggerState();
             audio_service_.EnableRawCapture(false);
             audio_service_.EnableVoiceProcessing(false);
             listening_profile_ = ListeningProfileAfterStop(listening_profile_);
@@ -1117,6 +1255,124 @@ void Application::HandleStateChangedEvent() {
             // Do nothing
             break;
     }
+}
+
+void Application::SetWakeMode(WakeMode mode) {
+    Settings wake_settings("wake", true);
+    wake_settings.SetString("mode", WakeModeToString(mode));
+    wake_mode_.store(mode, std::memory_order_release);
+    ESP_LOGI(TAG, "Wake mode updated: %s", WakeModeToString(mode));
+
+    Schedule([this]() {
+        if (GetDeviceState() == kDeviceStateIdle) {
+            StopVadGateResumeTimer();
+            AbortVadGateCapture(true);
+            ReconcileIdleWakeMode(false);
+        } else if (GetDeviceState() == kDeviceStateSpeaking &&
+                   listening_mode_ != kListeningModeRealtime) {
+            audio_service_.EnableWakeWordDetection(
+                GetWakeMode() == WakeMode::kWakeNet && audio_service_.IsAfeWakeWord());
+        }
+    });
+}
+
+void Application::SetVadGateTimingMs(int silence_timeout_ms, int max_capture_ms) {
+    int clamped_silence = ClampVadSilenceTimeoutMs(silence_timeout_ms);
+    int clamped_max_cap = ClampVadMaxCaptureMs(max_capture_ms);
+    Settings wake_settings("wake", true);
+    wake_settings.SetInt("silence_ms", clamped_silence);
+    wake_settings.SetInt("max_cap_ms", clamped_max_cap);
+    vad_silence_timeout_ms_.store(clamped_silence, std::memory_order_release);
+    vad_max_capture_ms_.store(clamped_max_cap, std::memory_order_release);
+    audio_service_.SetVadGateTimingMs(clamped_silence, clamped_max_cap);
+    ESP_LOGI(TAG, "VAD gate timing updated: silence_timeout_ms=%d max_capture_ms=%d",
+             clamped_silence, clamped_max_cap);
+}
+
+void Application::AbortVadGateCapture(bool send_abort) {
+    audio_service_.AbortVadGateCapture();
+    if (vad_gate_stream_open_) {
+        if (send_abort && protocol_ && protocol_->IsTransportConnected()) {
+            protocol_->SendAbortListening();
+        }
+        vad_gate_stream_open_ = false;
+        vad_gate_open_gen_ = 0;
+    }
+}
+
+void Application::UpdateVadGateTriggerState() {
+    bool can_trigger = (GetDeviceState() == kDeviceStateIdle) &&
+        (GetWakeMode() == WakeMode::kVadGate) &&
+        (protocol_ != nullptr && protocol_->IsTransportConnected());
+    audio_service_.SetVadGateCanTrigger(can_trigger);
+}
+
+void Application::StartVadGateResumeTimer() {
+    vad_gate_resume_pending_ = true;
+    if (vad_gate_resume_timer_ != nullptr) {
+        esp_timer_stop(vad_gate_resume_timer_);
+        esp_timer_start_periodic(vad_gate_resume_timer_, 100000); // 100 ms non-blocking poll
+    }
+}
+
+void Application::StopVadGateResumeTimer() {
+    vad_gate_resume_pending_ = false;
+    if (vad_gate_resume_timer_ != nullptr) {
+        esp_timer_stop(vad_gate_resume_timer_);
+    }
+}
+
+void Application::ReconcileIdleWakeMode(bool from_listening) {
+    WakeMode mode = GetWakeMode();
+    if (mode == WakeMode::kWakeNet) {
+        UpdateVadGateTriggerState();
+        audio_service_.EnableVoiceProcessing(false);
+        audio_service_.EnableWakeWordDetection(true);
+        return;
+    }
+    if (mode == WakeMode::kOff) {
+        UpdateVadGateTriggerState();
+        audio_service_.EnableVoiceProcessing(false);
+        audio_service_.EnableWakeWordDetection(false);
+        return;
+    }
+
+    // WakeMode::kVadGate
+    audio_service_.EnableWakeWordDetection(false);
+    if (from_listening) {
+        // Reset AFE VAD state & apply short guard so explicit recording tail
+        // cannot immediately re-trigger a duplicate vad_gate capture.
+        audio_service_.EnableVoiceProcessing(false);
+        audio_service_.SetVadGateGuardMs(300);
+        UpdateVadGateTriggerState();
+        StartVadGateResumeTimer();
+        return;
+    }
+
+    UpdateVadGateTriggerState();
+    if (!audio_service_.IsPlaybackBusy() && audio_service_.MsSinceLastOutput() >= 500) {
+        audio_service_.EnableVadGateProcessing(true);
+    } else {
+        // Non-blocking defer until TTS playback finishes + 500 ms echo guard.
+        StartVadGateResumeTimer();
+    }
+}
+
+void Application::HandleVadGateTickEvent() {
+    if (!vad_gate_resume_pending_) {
+        StopVadGateResumeTimer();
+        return;
+    }
+    if (GetDeviceState() != kDeviceStateIdle || GetWakeMode() != WakeMode::kVadGate) {
+        StopVadGateResumeTimer();
+        return;
+    }
+    if (audio_service_.IsPlaybackBusy() || audio_service_.MsSinceLastOutput() < 500) {
+        return;
+    }
+    StopVadGateResumeTimer();
+    UpdateVadGateTriggerState();
+    audio_service_.EnableVadGateProcessing(true);
 }
 
 void Application::Schedule(std::function<void()>&& callback) {

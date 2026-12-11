@@ -106,11 +106,19 @@ void AudioService::Initialize(AudioCodec* codec) {
 #endif
 
     audio_processor_->OnOutput([this](std::vector<int16_t>&& data) {
+        if (vad_gate_mode_.load(std::memory_order_acquire)) {
+            HandleVadGateFrame(std::move(data));
+            return;
+        }
         PushTaskToEncodeQueue(kAudioTaskTypeEncodeToSendQueue, std::move(data));
     });
 
     audio_processor_->OnVadStateChange([this](bool speaking) {
         voice_detected_ = speaking;
+        {
+            std::lock_guard<std::mutex> lock(vad_gate_mutex_);
+            vad_gate_speech_ = speaking;
+        }
         if (callbacks_.on_vad_change) {
             callbacks_.on_vad_change(speaking);
         }
@@ -184,10 +192,19 @@ void AudioService::Stop() {
         AS_EVENT_AUDIO_PROCESSOR_RUNNING |
         AS_EVENT_RAW_CAPTURE_RUNNING);
     raw_capture_generation_.fetch_add(1, std::memory_order_acq_rel);
+    vad_gate_mode_.store(false, std::memory_order_release);
+    vad_gate_generation_.fetch_add(1, std::memory_order_acq_rel);
     ReleaseRawCaptureStorage();
+
+    {
+        std::lock_guard<std::mutex> vg_lock(vad_gate_mutex_);
+        vad_gate_.Reset();
+        vad_gate_speech_ = false;
+    }
 
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
     audio_encode_queue_.clear();
+    vad_gate_encode_queue_.clear();
     audio_decode_queue_.clear();
     audio_playback_queue_.clear();
     audio_testing_queue_.clear();
@@ -487,6 +504,7 @@ void AudioService::AudioOutputTask() {
         }
 
         auto task = std::move(audio_playback_queue_.front());
+        playback_active_.store(true, std::memory_order_release);
         audio_playback_queue_.pop_front();
         audio_queue_cv_.notify_all();
         lock.unlock();
@@ -501,6 +519,8 @@ void AudioService::AudioOutputTask() {
 
         /* Update the last output time */
         last_output_time_ = std::chrono::steady_clock::now();
+        last_output_time_us_.store(esp_timer_get_time(), std::memory_order_release);
+        playback_active_.store(false, std::memory_order_release);
         debug_statistics_.playback_count++;
 
 #if CONFIG_USE_SERVER_AEC
@@ -521,6 +541,7 @@ void AudioService::OpusCodecTask() {
         audio_queue_cv_.wait(lock, [this]() {
             return service_stopped_ ||
                 (!audio_encode_queue_.empty() && audio_send_queue_.size() < MAX_SEND_PACKETS_IN_QUEUE) ||
+                (!vad_gate_encode_queue_.empty() && audio_send_queue_.size() < MAX_SEND_PACKETS_IN_QUEUE) ||
                 (!audio_decode_queue_.empty() && audio_playback_queue_.size() < MAX_PLAYBACK_TASKS_IN_QUEUE);
         });
         if (service_stopped_) {
@@ -530,6 +551,7 @@ void AudioService::OpusCodecTask() {
         /* Decode the audio from decode queue */
         if (!audio_decode_queue_.empty() && audio_playback_queue_.size() < MAX_PLAYBACK_TASKS_IN_QUEUE) {
             auto packet = std::move(audio_decode_queue_.front());
+            decoding_active_.store(true, std::memory_order_release);
             audio_decode_queue_.pop_front();
             audio_queue_cv_.notify_all();
             lock.unlock();
@@ -570,15 +592,18 @@ void AudioService::OpusCodecTask() {
                     }
                     lock.lock();
                     audio_playback_queue_.push_back(std::move(task));
+                    decoding_active_.store(false, std::memory_order_release);
                     audio_queue_cv_.notify_all();
                     debug_statistics_.decode_count++;
                 } else {
                     ESP_LOGE(TAG, "Failed to decode audio after resize, error code: %d", ret);
                     lock.lock();
+                    decoding_active_.store(false, std::memory_order_release);
                 }
             } else {
                 ESP_LOGE(TAG, "Audio decoder is not configured");
                 lock.lock();
+                decoding_active_.store(false, std::memory_order_release);
             }
             debug_statistics_.decode_count++;
         }
@@ -646,6 +671,77 @@ void AudioService::OpusCodecTask() {
             }
             if (is_raw_capture_task) {
                 ReturnRawCaptureFrame(std::move(task->raw_capture_frame), task->raw_capture_generation);
+            }
+            lock.lock();
+        }
+        /* Encode local VAD-gated capture tasks in strict FIFO order */
+        if (!vad_gate_encode_queue_.empty() && audio_send_queue_.size() < MAX_SEND_PACKETS_IN_QUEUE) {
+            auto task = std::move(vad_gate_encode_queue_.front());
+            vad_gate_encode_queue_.pop_front();
+            audio_queue_cv_.notify_all();
+            lock.unlock();
+
+            uint32_t gen = task->vad_gate_generation;
+            if (gen == 0 || gen != vad_gate_generation_.load(std::memory_order_acquire)) {
+                lock.lock();
+                continue;
+            }
+
+            if (task->type == kAudioTaskTypeVadGateStart || task->type == kAudioTaskTypeVadGateEnd) {
+                auto packet = std::make_unique<AudioStreamPacket>();
+                packet->kind = (task->type == kAudioTaskTypeVadGateStart)
+                    ? AudioPacketKind::kVadGateStart
+                    : AudioPacketKind::kVadGateStop;
+                packet->vad_gate_generation = gen;
+                bool queued = false;
+                {
+                    std::lock_guard<std::mutex> lock2(audio_queue_mutex_);
+                    if (gen == vad_gate_generation_.load(std::memory_order_acquire)) {
+                        audio_send_queue_.push_back(std::move(packet));
+                        queued = true;
+                    }
+                }
+                if (queued && callbacks_.on_send_queue_available) {
+                    callbacks_.on_send_queue_available();
+                }
+                lock.lock();
+                continue;
+            }
+
+            if (opus_encoder_ != nullptr && task->pcm.size() == (size_t)encoder_frame_size_) {
+                std::vector<uint8_t> buf(encoder_outbuf_size_);
+                esp_audio_enc_in_frame_t in = {
+                    .buffer = (uint8_t *)(task->pcm.data()),
+                    .len = (uint32_t)(encoder_frame_size_ * sizeof(int16_t)),
+                };
+                esp_audio_enc_out_frame_t out = {
+                    .buffer = buf.data(),
+                    .len = (uint32_t)encoder_outbuf_size_,
+                    .encoded_bytes = 0,
+                };
+                auto ret = esp_opus_enc_process(opus_encoder_, &in, &out);
+                if (ret == ESP_AUDIO_ERR_OK) {
+                    auto packet = std::make_unique<AudioStreamPacket>();
+                    packet->kind = AudioPacketKind::kAudioData;
+                    packet->frame_duration = OPUS_FRAME_DURATION_MS;
+                    packet->sample_rate = 16000;
+                    packet->vad_gate_generation = gen;
+                    packet->payload.assign(buf.data(), buf.data() + out.encoded_bytes);
+                    bool queued = false;
+                    {
+                        std::lock_guard<std::mutex> lock2(audio_queue_mutex_);
+                        if (gen == vad_gate_generation_.load(std::memory_order_acquire)) {
+                            audio_send_queue_.push_back(std::move(packet));
+                            queued = true;
+                        }
+                    }
+                    if (queued && callbacks_.on_send_queue_available) {
+                        callbacks_.on_send_queue_available();
+                    }
+                    debug_statistics_.encode_count++;
+                } else {
+                    ESP_LOGE(TAG, "Failed to encode vad_gate audio, error code: %d", ret);
+                }
             }
             lock.lock();
         }
@@ -737,6 +833,10 @@ std::unique_ptr<AudioStreamPacket> AudioService::PopPacketFromSendQueue() {
             raw_capture_generation_.load(std::memory_order_acquire) != packet->raw_capture_generation) {
             continue;
         }
+        if (packet->vad_gate_generation != 0 &&
+            vad_gate_generation_.load(std::memory_order_acquire) != packet->vad_gate_generation) {
+            continue;
+        }
         return packet;
     }
     return nullptr;
@@ -790,9 +890,174 @@ void AudioService::EnableWakeWordDetection(bool enable) {
     }
 }
 
+void AudioService::DropVadGateQueuedDataLocked() {
+    vad_gate_encode_queue_.clear();
+    for (auto it = audio_send_queue_.begin(); it != audio_send_queue_.end();) {
+        if ((*it)->vad_gate_generation != 0) {
+            it = audio_send_queue_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void AudioService::AbortVadGateCapture() {
+    std::lock_guard<std::mutex> vg_lock(vad_gate_mutex_);
+    vad_gate_.Reset();
+    vad_gate_speech_ = false;
+    uint32_t next = vad_gate_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (next == 0) {
+        vad_gate_generation_.fetch_add(1, std::memory_order_acq_rel);
+    }
+    std::lock_guard<std::mutex> q_lock(audio_queue_mutex_);
+    DropVadGateQueuedDataLocked();
+    audio_queue_cv_.notify_all();
+}
+
+void AudioService::FailCloseVadGate(bool enter_wait_silence) {
+    std::lock_guard<std::mutex> vg_lock(vad_gate_mutex_);
+    if (enter_wait_silence) {
+        vad_gate_.EnterWaitSilence();
+    } else {
+        vad_gate_.Reset();
+    }
+    uint32_t next = vad_gate_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (next == 0) {
+        vad_gate_generation_.fetch_add(1, std::memory_order_acq_rel);
+    }
+    std::lock_guard<std::mutex> q_lock(audio_queue_mutex_);
+    DropVadGateQueuedDataLocked();
+    audio_queue_cv_.notify_all();
+}
+
+void AudioService::SetVadGateCanTrigger(bool can_trigger) {
+    vad_gate_can_trigger_.store(can_trigger, std::memory_order_release);
+}
+
+void AudioService::SetVadGateGuardMs(int64_t guard_ms) {
+    if (guard_ms <= 0) {
+        vad_gate_guard_until_us_.store(0, std::memory_order_release);
+        return;
+    }
+    vad_gate_guard_until_us_.store(esp_timer_get_time() + guard_ms * 1000LL, std::memory_order_release);
+}
+
+void AudioService::SetVadGateTimingMs(int silence_timeout_ms, int max_capture_ms) {
+    size_t silence_frames = VadSilenceTimeoutMsToFrames(silence_timeout_ms);
+    size_t max_frames = VadMaxCaptureMsToFrames(max_capture_ms);
+    std::lock_guard<std::mutex> lock(vad_gate_mutex_);
+    vad_gate_.SetTimingFrames(silence_frames, max_frames);
+}
+
+void AudioService::HandleVadGateFrame(std::vector<int16_t>&& pcm) {
+    bool trigger_abort_cb = false;
+    uint32_t aborted_gen = 0;
+    {
+        std::lock_guard<std::mutex> vg_lock(vad_gate_mutex_);
+        if (!vad_gate_mode_.load(std::memory_order_acquire)) {
+            return;
+        }
+        bool allow_trigger = vad_gate_can_trigger_.load(std::memory_order_acquire) &&
+            !IsPlaybackBusy() &&
+            MsSinceLastOutput() >= kVadGatePostTtsGuardMs &&
+            esp_timer_get_time() >= vad_gate_guard_until_us_.load(std::memory_order_acquire);
+
+        auto out = vad_gate_.FeedFrame(std::move(pcm), vad_gate_speech_, allow_trigger);
+        if (!out.emit_start && out.frames.empty() && !out.emit_stop) {
+            return;
+        }
+
+        size_t needed = (out.emit_start ? 1 : 0) + out.frames.size() + (out.emit_stop ? 1 : 0);
+        std::lock_guard<std::mutex> q_lock(audio_queue_mutex_);
+        if (vad_gate_encode_queue_.size() + needed > MAX_VAD_GATE_ENCODE_TASKS) {
+            ESP_LOGW(TAG, "vad_gate encode queue overflow (size=%u needed=%u); fail-closing capture",
+                     (unsigned)vad_gate_encode_queue_.size(), (unsigned)needed);
+            aborted_gen = vad_gate_generation_.load(std::memory_order_acquire);
+            uint32_t next = vad_gate_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+            if (next == 0) {
+                vad_gate_generation_.fetch_add(1, std::memory_order_acq_rel);
+            }
+            DropVadGateQueuedDataLocked();
+            vad_gate_.EnterWaitSilence();
+            audio_queue_cv_.notify_all();
+            trigger_abort_cb = true;
+        } else {
+            uint32_t gen = vad_gate_generation_.load(std::memory_order_acquire);
+            if (out.emit_start) {
+                gen = vad_gate_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+                if (gen == 0) {
+                    gen = vad_gate_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+                }
+                auto start_task = std::make_unique<AudioTask>();
+                start_task->type = kAudioTaskTypeVadGateStart;
+                start_task->vad_gate_generation = gen;
+                vad_gate_encode_queue_.push_back(std::move(start_task));
+            }
+            for (auto& frame : out.frames) {
+                auto enc_task = std::make_unique<AudioTask>();
+                enc_task->type = kAudioTaskTypeVadGateEncode;
+                enc_task->vad_gate_generation = gen;
+                enc_task->pcm = std::move(frame);
+                vad_gate_encode_queue_.push_back(std::move(enc_task));
+            }
+            if (out.emit_stop) {
+                auto end_task = std::make_unique<AudioTask>();
+                end_task->type = kAudioTaskTypeVadGateEnd;
+                end_task->vad_gate_generation = gen;
+                vad_gate_encode_queue_.push_back(std::move(end_task));
+            }
+            audio_queue_cv_.notify_all();
+        }
+    }
+    if (trigger_abort_cb && callbacks_.on_vad_gate_abort) {
+        callbacks_.on_vad_gate_abort(aborted_gen);
+    }
+}
+
+void AudioService::EnableVadGateProcessing(bool enable) {
+    ESP_LOGD(TAG, "%s vad_gate processing", enable ? "Enabling" : "Disabling");
+    if (enable) {
+        xEventGroupClearBits(event_group_, AS_EVENT_RAW_CAPTURE_RUNNING);
+        raw_capture_generation_.fetch_add(1, std::memory_order_acq_rel);
+        ReleaseRawCaptureStorage();
+
+        if (!audio_processor_initialized_) {
+            audio_processor_->Initialize(codec_, OPUS_FRAME_DURATION_MS, models_list_);
+            audio_processor_initialized_ = true;
+        }
+
+        AbortVadGateCapture();
+        vad_gate_mode_.store(true, std::memory_order_release);
+
+        // Intentionally do NOT call ResetDecoder() here so passive vad_gate
+        // resumption after TTS never truncates trailing playback frames.
+        if (!IsAudioProcessorRunning()) {
+            audio_input_need_warmup_ = false;
+            {
+                std::lock_guard<std::mutex> lock(input_resampler_mutex_);
+                if (input_resampler_ != nullptr) {
+                    esp_ae_rate_cvt_reset(input_resampler_);
+                }
+            }
+            audio_processor_->Start();
+            xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING);
+        }
+    } else {
+        vad_gate_mode_.store(false, std::memory_order_release);
+        AbortVadGateCapture();
+        if (audio_processor_initialized_) {
+            audio_processor_->Stop();
+        }
+        xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING);
+    }
+}
+
 void AudioService::EnableVoiceProcessing(bool enable) {
     ESP_LOGD(TAG, "%s voice processing", enable ? "Enabling" : "Disabling");
     if (enable) {
+        bool promoted_from_vad_gate = vad_gate_mode_.exchange(false, std::memory_order_acq_rel) &&
+            IsAudioProcessorRunning();
+        AbortVadGateCapture();
         xEventGroupClearBits(event_group_, AS_EVENT_RAW_CAPTURE_RUNNING);
         raw_capture_generation_.fetch_add(1, std::memory_order_acq_rel);
         audio_queue_cv_.notify_all();
@@ -804,19 +1069,25 @@ void AudioService::EnableVoiceProcessing(bool enable) {
 
         /* We should make sure no audio is playing */
         ResetDecoder();
-        audio_input_need_warmup_ = true;
-        // Reset input resampler to clear cached data from previous mode (e.g. WakeWord)
-        // This prevents buffer overflow when switching between different feed sizes
-        {
-            std::lock_guard<std::mutex> lock(input_resampler_mutex_);
-            if (input_resampler_ != nullptr) {
-                esp_ae_rate_cvt_reset(input_resampler_);
+        if (!promoted_from_vad_gate) {
+            audio_input_need_warmup_ = true;
+            // Reset input resampler to clear cached data from previous mode (e.g. WakeWord)
+            // This prevents buffer overflow when switching between different feed sizes
+            {
+                std::lock_guard<std::mutex> lock(input_resampler_mutex_);
+                if (input_resampler_ != nullptr) {
+                    esp_ae_rate_cvt_reset(input_resampler_);
+                }
             }
+            audio_processor_->Start();
+            xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING);
         }
-        audio_processor_->Start();
-        xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING);
     } else {
-        audio_processor_->Stop();
+        vad_gate_mode_.store(false, std::memory_order_release);
+        AbortVadGateCapture();
+        if (audio_processor_initialized_) {
+            audio_processor_->Stop();
+        }
         xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING);
     }
 }
@@ -824,6 +1095,8 @@ void AudioService::EnableVoiceProcessing(bool enable) {
 void AudioService::EnableRawCapture(bool enable) {
     ESP_LOGD(TAG, "%s raw capture", enable ? "Enabling" : "Disabling");
     if (enable) {
+        vad_gate_mode_.store(false, std::memory_order_release);
+        AbortVadGateCapture();
         raw_capture_generation_.fetch_add(1, std::memory_order_acq_rel);
         audio_queue_cv_.notify_all();
         if (audio_processor_initialized_) {
@@ -901,7 +1174,29 @@ void AudioService::PlaySound(const std::string_view& ogg) {
 
 bool AudioService::IsIdle() {
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
-    return audio_encode_queue_.empty() && audio_decode_queue_.empty() && audio_playback_queue_.empty() && audio_testing_queue_.empty();
+    return audio_encode_queue_.empty() && vad_gate_encode_queue_.empty() &&
+        audio_decode_queue_.empty() && audio_playback_queue_.empty() &&
+        audio_testing_queue_.empty();
+}
+
+bool AudioService::IsPlaybackBusy() {
+    if (playback_active_.load(std::memory_order_acquire) ||
+        decoding_active_.load(std::memory_order_acquire)) {
+        return true;
+    }
+    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    return playback_active_.load(std::memory_order_acquire) ||
+        decoding_active_.load(std::memory_order_acquire) ||
+        !audio_decode_queue_.empty() || !audio_playback_queue_.empty();
+}
+
+int64_t AudioService::MsSinceLastOutput() const {
+    int64_t last_us = last_output_time_us_.load(std::memory_order_acquire);
+    if (last_us == 0) {
+        return 1000000;
+    }
+    int64_t diff_us = esp_timer_get_time() - last_us;
+    return diff_us > 0 ? (diff_us / 1000) : 0;
 }
 
 void AudioService::WaitForPlaybackQueueEmpty() {

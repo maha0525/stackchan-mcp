@@ -350,28 +350,31 @@ async def push_audio_capture(
     frames: Sequence[bytes],
     *,
     session_id: str = "",
+    listen_mode: str = "",
+    capture_id: int | None = None,
+    listen_stage: str = "",
     timeout_s: float = 10.0,
 ) -> bool:
     """POST a device-driven listen capture to the configured hook URL.
 
     Args:
-        hook_url: Receiver URL (typically the SAIVerse-side
-            ``audio_input_relay`` endpoint). Must be set.
+        hook_url: Receiver URL (typically the host-side audio hook endpoint).
         token: Bearer token for ``Authorization: Bearer <token>``.
-            Empty string disables auth header (mirroring
-            ``STACKCHAN_TOKEN`` semantics — gateway logs a warning at
-            startup when the token is unset).
+            Empty string disables auth header.
         frames: Raw Opus packets from the device for this listen window.
-        session_id: ESP32 connection session ID, forwarded to the
-            receiver via the ``X-StackChan-Session`` header so the
-            receiver can correlate captures with vessel pairing.
-        timeout_s: Total HTTP timeout (default 10s; an Ogg blob for a
-            5-minute capture is well under 1 MB so this is generous).
+        session_id: ESP32 connection session ID, forwarded via
+            ``X-StackChan-Session``.
+        listen_mode: Optional listen mode (e.g. ``"vad_gate"``, ``"manual"``),
+            forwarded via ``X-StackChan-Listen-Mode``.
+        capture_id: Optional monotonic capture ID, forwarded via
+            ``X-StackChan-Capture-Id`` to correlate mid-utterance probes with
+            the final audio payload.
+        listen_stage: Optional stage label (e.g. ``"final"``), forwarded via
+            ``X-StackChan-Listen-Stage``.
+        timeout_s: Total HTTP timeout (default 10s).
 
     Returns:
-        ``True`` if the POST returned 2xx, ``False`` otherwise (including
-        on Ogg pack failure or network error). Failures are logged at
-        WARNING; callers do not need to log again.
+        ``True`` if the POST returned 2xx, ``False`` otherwise.
     """
     if not frames:
         logger.debug(
@@ -392,6 +395,12 @@ async def push_audio_capture(
         "Content-Type": "audio/ogg",
         "X-StackChan-Session": session_id,
     }
+    if listen_mode:
+        headers["X-StackChan-Listen-Mode"] = listen_mode
+    if capture_id is not None:
+        headers["X-StackChan-Capture-Id"] = str(capture_id)
+    if listen_stage:
+        headers["X-StackChan-Listen-Stage"] = listen_stage
     if token:
         headers["Authorization"] = f"Bearer {token}"
 
@@ -427,6 +436,109 @@ async def push_audio_capture(
     except Exception as exc:
         logger.warning(
             "audio_input_hook: POST failed (unexpected) session=%s: %s",
+            session_id, exc,
+        )
+        return False
+
+
+async def push_audio_probe(
+    hook_url: str,
+    token: str,
+    frames: Sequence[bytes],
+    *,
+    session_id: str = "",
+    listen_mode: str = "vad_gate",
+    capture_id: int | None = None,
+    timeout_s: float = 10.0,
+) -> dict[str, object] | None:
+    """POST a mid-utterance Ogg/Opus snapshot as a ``probe`` stage request.
+
+    Returns the decoded JSON response dict on 2xx, or ``None`` on error /
+    non-JSON response.
+    """
+    if not frames:
+        return None
+    try:
+        ogg_payload = pack_opus_frames_to_ogg(frames)
+    except Exception as exc:
+        logger.warning(
+            "audio_input_hook: probe Ogg pack failed for %d frames (session=%s): %s",
+            len(frames), session_id, exc,
+        )
+        return None
+
+    headers = {
+        "Content-Type": "audio/ogg",
+        "X-StackChan-Session": session_id,
+        "X-StackChan-Listen-Stage": "probe",
+    }
+    if listen_mode:
+        headers["X-StackChan-Listen-Mode"] = listen_mode
+    if capture_id is not None:
+        headers["X-StackChan-Capture-Id"] = str(capture_id)
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(
+                hook_url,
+                data=ogg_payload,
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=timeout_s),
+            ) as response:
+                if 200 <= response.status < 300:
+                    try:
+                        data = await response.json(content_type=None)
+                    except Exception:
+                        return {}
+                    return data if isinstance(data, dict) else {}
+                logger.debug(
+                    "audio_input_hook: probe returned status=%d session=%s",
+                    response.status, session_id,
+                )
+                return None
+    except Exception as exc:
+        logger.debug(
+            "audio_input_hook: probe failed session=%s: %s", session_id, exc
+        )
+        return None
+
+
+async def notify_audio_abort(
+    hook_url: str,
+    token: str,
+    *,
+    session_id: str = "",
+    listen_mode: str = "vad_gate",
+    capture_id: int | None = None,
+    timeout_s: float = 5.0,
+) -> bool:
+    """Notify the audio hook that a probed capture was aborted or preempted."""
+    headers = {
+        "Content-Type": "application/octet-stream",
+        "X-StackChan-Session": session_id,
+        "X-StackChan-Listen-Stage": "abort",
+    }
+    if listen_mode:
+        headers["X-StackChan-Listen-Mode"] = listen_mode
+    if capture_id is not None:
+        headers["X-StackChan-Capture-Id"] = str(capture_id)
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(
+                hook_url,
+                data=b"",
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=timeout_s),
+            ) as response:
+                return 200 <= response.status < 300
+    except Exception as exc:
+        logger.debug(
+            "audio_input_hook: abort notify failed session=%s: %s",
             session_id, exc,
         )
         return False

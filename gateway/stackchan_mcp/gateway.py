@@ -141,6 +141,17 @@ class Gateway:
         )
 
     @property
+    def audio_hook_probe_enabled(self) -> bool:
+        """Opt-in flag for mid-utterance ``vad_gate`` probe POSTs.
+
+        Disabled by default so existing ``STACKCHAN_AUDIO_HOOK_URL`` receivers
+        that do not inspect ``X-StackChan-Listen-Stage`` never receive partial
+        audio captures.
+        """
+        raw = os.getenv("STACKCHAN_AUDIO_HOOK_PROBE", "").strip().lower()
+        return raw in ("1", "true", "yes", "on")
+
+    @property
     def pcm_token(self) -> str:
         """Bearer token expected by the /pcm HTTP endpoint.
 
@@ -172,6 +183,7 @@ class Gateway:
             vision_token=self.vision_token,
             audio_hook_url=self.audio_hook_url,
             audio_hook_token=self.audio_hook_token,
+            audio_hook_probe_enabled=self.audio_hook_probe_enabled,
         )
 
         # Start HTTP capture server. Hosts /capture, /pcm, and the

@@ -1308,13 +1308,23 @@ async def manager_with_hook(monkeypatch):
     """
     calls: list[dict] = []
 
-    async def _fake_push(hook_url, token, frames, *, session_id="", timeout_s=10.0):
+    async def _fake_push(
+        hook_url,
+        token,
+        frames,
+        *,
+        session_id="",
+        listen_mode="",
+        timeout_s=10.0,
+    ):
         calls.append(
             {
                 "hook_url": hook_url,
                 "token": token,
                 "frames": list(frames),
                 "session_id": session_id,
+                "listen_mode": listen_mode,
+                "timeout_s": timeout_s,
             }
         )
         return True

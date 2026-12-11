@@ -36,13 +36,23 @@ void AfeAudioProcessor::Initialize(AudioCodec* codec, int frame_duration_ms, srm
 
     char* ns_model_name = esp_srmodel_filter(models, ESP_NSNET_PREFIX, NULL);
     char* vad_model_name = esp_srmodel_filter(models, ESP_VADN_PREFIX, NULL);
+    ESP_LOGI(TAG, "AFE models: input_format=%s ns=%s vad=%s",
+        input_format.c_str(),
+        ns_model_name ? ns_model_name : "(none)",
+        vad_model_name ? vad_model_name : "(webrtc_default)");
     
     afe_config_t* afe_config = afe_config_init(input_format.c_str(), NULL, AFE_TYPE_VC, AFE_MODE_HIGH_PERF);
     afe_config->aec_mode = AEC_MODE_VOIP_HIGH_PERF;
-    afe_config->vad_mode = VAD_MODE_0;
-    afe_config->vad_min_noise_ms = 100;
     if (vad_model_name != nullptr) {
         afe_config->vad_model_name = vad_model_name;
+        // VAD_MODE_1 balances fast speech onset (avoiding delayed triggers on
+        // soft wake words) against VAD_MODE_0's loosest noise-floor triggers.
+        afe_config->vad_mode = VAD_MODE_1;
+        afe_config->vad_min_speech_ms = 128;
+        afe_config->vad_min_noise_ms = 160;
+    } else {
+        afe_config->vad_mode = VAD_MODE_0;
+        afe_config->vad_min_noise_ms = 100;
     }
 
     if (ns_model_name != nullptr) {
@@ -107,17 +117,31 @@ void AfeAudioProcessor::Feed(std::vector<int16_t>&& data) {
 }
 
 void AfeAudioProcessor::Start() {
+    {
+        std::lock_guard<std::mutex> lock(output_mutex_);
+        is_speaking_ = false;
+        output_buffer_.clear();
+    }
+    run_generation_.fetch_add(1, std::memory_order_acq_rel);
     xEventGroupSetBits(event_group_, PROCESSOR_RUNNING);
 }
 
 void AfeAudioProcessor::Stop() {
     xEventGroupClearBits(event_group_, PROCESSOR_RUNNING);
+    run_generation_.fetch_add(1, std::memory_order_acq_rel);
 
-    std::lock_guard<std::mutex> lock(input_buffer_mutex_);
-    if (afe_data_ != nullptr) {
-        afe_iface_->reset_buffer(afe_data_);
+    {
+        std::lock_guard<std::mutex> lock(input_buffer_mutex_);
+        if (afe_data_ != nullptr) {
+            afe_iface_->reset_buffer(afe_data_);
+        }
+        input_buffer_.clear();
     }
-    input_buffer_.clear();
+    {
+        std::lock_guard<std::mutex> lock(output_mutex_);
+        is_speaking_ = false;
+        output_buffer_.clear();
+    }
 }
 
 bool AfeAudioProcessor::IsRunning() {
@@ -140,9 +164,11 @@ void AfeAudioProcessor::AudioProcessorTask() {
 
     while (true) {
         xEventGroupWaitBits(event_group_, PROCESSOR_RUNNING, pdFALSE, pdTRUE, portMAX_DELAY);
+        uint32_t gen = run_generation_.load(std::memory_order_acquire);
 
-        auto res = afe_iface_->fetch_with_delay(afe_data_, portMAX_DELAY);
-        if ((xEventGroupGetBits(event_group_) & PROCESSOR_RUNNING) == 0) {
+        auto res = afe_iface_->fetch_with_delay(afe_data_, pdMS_TO_TICKS(100));
+        if ((xEventGroupGetBits(event_group_) & PROCESSOR_RUNNING) == 0 ||
+            run_generation_.load(std::memory_order_acquire) != gen) {
             continue;
         }
         if (res == nullptr || res->ret_value == ESP_FAIL) {
@@ -153,34 +179,53 @@ void AfeAudioProcessor::AudioProcessorTask() {
         }
 
         // VAD state change
-        if (vad_state_change_callback_) {
-            if (res->vad_state == VAD_SPEECH && !is_speaking_) {
-                is_speaking_ = true;
-                vad_state_change_callback_(true);
-            } else if (res->vad_state == VAD_SILENCE && is_speaking_) {
-                is_speaking_ = false;
-                vad_state_change_callback_(false);
+        bool fire_vad_change = false;
+        bool vad_speaking = false;
+        std::vector<std::vector<int16_t>> ready_frames;
+        {
+            std::lock_guard<std::mutex> lock(output_mutex_);
+            if (run_generation_.load(std::memory_order_acquire) != gen) {
+                continue;
+            }
+            if (vad_state_change_callback_) {
+                if (res->vad_state == VAD_SPEECH && !is_speaking_) {
+                    is_speaking_ = true;
+                    fire_vad_change = true;
+                    vad_speaking = true;
+                } else if (res->vad_state == VAD_SILENCE && is_speaking_) {
+                    is_speaking_ = false;
+                    fire_vad_change = true;
+                    vad_speaking = false;
+                }
+            }
+
+            if (output_callback_) {
+                size_t samples = res->data_size / sizeof(int16_t);
+                output_buffer_.insert(output_buffer_.end(), res->data, res->data + samples);
+
+                while (output_buffer_.size() >= frame_samples_) {
+                    if (output_buffer_.size() == frame_samples_) {
+                        ready_frames.push_back(std::move(output_buffer_));
+                        output_buffer_.clear();
+                        output_buffer_.reserve(frame_samples_);
+                    } else {
+                        ready_frames.emplace_back(output_buffer_.begin(), output_buffer_.begin() + frame_samples_);
+                        output_buffer_.erase(output_buffer_.begin(), output_buffer_.begin() + frame_samples_);
+                    }
+                }
             }
         }
 
-        if (output_callback_) {
-            size_t samples = res->data_size / sizeof(int16_t);
-            
-            // Add data to buffer
-            output_buffer_.insert(output_buffer_.end(), res->data, res->data + samples);
-            
-            // Output complete frames when buffer has enough data
-            while (output_buffer_.size() >= frame_samples_) {
-                if (output_buffer_.size() == frame_samples_) {
-                    // If buffer size equals frame size, move the entire buffer
-                    output_callback_(std::move(output_buffer_));
-                    output_buffer_.clear();
-                    output_buffer_.reserve(frame_samples_);
-                } else {
-                    // If buffer size exceeds frame size, copy one frame and remove it
-                    output_callback_(std::vector<int16_t>(output_buffer_.begin(), output_buffer_.begin() + frame_samples_));
-                    output_buffer_.erase(output_buffer_.begin(), output_buffer_.begin() + frame_samples_);
-                }
+        if (fire_vad_change && vad_state_change_callback_ &&
+            run_generation_.load(std::memory_order_acquire) == gen) {
+            vad_state_change_callback_(vad_speaking);
+        }
+        for (auto& frame : ready_frames) {
+            if (run_generation_.load(std::memory_order_acquire) != gen) {
+                break;
+            }
+            if (output_callback_) {
+                output_callback_(std::move(frame));
             }
         }
     }

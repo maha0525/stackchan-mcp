@@ -43,9 +43,14 @@ logger = logging.getLogger(__name__)
 
 _recording_session_id: str | None = None
 _recording_owner: str | None = None
+_recording_mode: str = ""
+_recording_capture_id: int = 0
+_next_capture_id: int = 0
 _recording_frames: list[bytes] = []
 _recording_frame_hook: Callable[[bytes], Awaitable[None] | None] | None = None
 _recording_buffer_frames = True
+_accepting_frames = True
+_boundary_event: asyncio.Event | None = None
 
 
 _capture_lock: asyncio.Lock | None = None
@@ -66,34 +71,45 @@ def start_recording(
     session_id: str,
     *,
     owner: str = "listen",
+    mode: str = "",
     frame_hook: Callable[[bytes], Awaitable[None] | None] | None = None,
     buffer_frames: bool = True,
-) -> None:
-    """Open a fresh recording slot for ``session_id``.
+    accepting_frames: bool = True,
+) -> int:
+    """Open a fresh recording slot for ``session_id`` and return its capture ID.
 
     Any frames already buffered are discarded so a previous call that
     crashed before ``stop_recording`` cannot leak into the next
     capture. The orchestrator wraps start/stop in a try/finally to
     guarantee the slot is closed even on error.
     """
-    global _recording_session_id, _recording_owner
+    global _recording_session_id, _recording_owner, _recording_mode
+    global _recording_capture_id, _next_capture_id
     global _recording_frames, _recording_frame_hook, _recording_buffer_frames
+    global _accepting_frames, _boundary_event
     if _recording_session_id is not None:
         # Defensive: the lock should prevent this, but if it ever
         # fires we leak no audio — just log loudly so the regression
         # is visible.
         logger.warning(
-            "start_recording called while owner=%s session=%s was still "
+            "start_recording called while owner=%s mode=%s session=%s was still "
             "active; dropping %d buffered frames",
             _recording_owner,
+            _recording_mode,
             _recording_session_id,
             len(_recording_frames),
         )
+    _next_capture_id += 1
+    _recording_capture_id = _next_capture_id
     _recording_session_id = session_id
     _recording_owner = owner
+    _recording_mode = mode
     _recording_frames = []
     _recording_frame_hook = frame_hook
     _recording_buffer_frames = buffer_frames
+    _accepting_frames = accepting_frames
+    _boundary_event = None if accepting_frames else asyncio.Event()
+    return _recording_capture_id
 
 
 def stop_recording() -> list[bytes]:
@@ -103,14 +119,22 @@ def stop_recording() -> list[bytes]:
     cleared whether or not frames were captured so the next call to
     :func:`start_recording` starts clean.
     """
-    global _recording_session_id, _recording_owner
+    global _recording_session_id, _recording_owner, _recording_mode
+    global _recording_capture_id
     global _recording_frames, _recording_frame_hook, _recording_buffer_frames
+    global _accepting_frames, _boundary_event
     frames = _recording_frames
     _recording_session_id = None
     _recording_owner = None
+    _recording_mode = ""
+    _recording_capture_id = 0
     _recording_frames = []
     _recording_frame_hook = None
     _recording_buffer_frames = True
+    _accepting_frames = True
+    if _boundary_event is not None:
+        _boundary_event.set()
+        _boundary_event = None
     return frames
 
 
@@ -118,6 +142,17 @@ def stop_recording_if_owner(owner: str) -> list[bytes]:
     """Close the recording slot only if it is held by ``owner``."""
     if _recording_owner != owner:
         return []
+    return stop_recording()
+
+
+def stop_recording_if_capture(capture_id: int) -> list[bytes] | None:
+    """Close the recording slot only if its capture ID matches ``capture_id``.
+
+    Returns the captured frames when matched, or ``None`` if the slot is
+    inactive or already owned by a different capture (e.g. preempted).
+    """
+    if _recording_session_id is None or _recording_capture_id != capture_id:
+        return None
     return stop_recording()
 
 
@@ -129,6 +164,66 @@ def is_recording() -> bool:
 def recording_owner() -> str | None:
     """Return the owner label for the active recording slot, if any."""
     return _recording_owner
+
+
+def recording_mode() -> str:
+    """Return the mode label for the active recording slot (e.g. 'vad_gate')."""
+    return _recording_mode
+
+
+def recording_capture_id() -> int:
+    """Return the monotonic capture ID of the active slot (0 if idle)."""
+    return _recording_capture_id
+
+
+def recording_frames_snapshot(capture_id: int) -> list[bytes] | None:
+    """Return a shallow copy of buffered Opus frames if ``capture_id`` is active."""
+    if _recording_session_id is None or _recording_capture_id != capture_id:
+        return None
+    return list(_recording_frames)
+
+
+def is_vad_gate_recording() -> bool:
+    """Return ``True`` when a passive device-driven vad_gate capture holds the slot."""
+    return (
+        _recording_session_id is not None
+        and _recording_owner == "device"
+        and _recording_mode == "vad_gate"
+    )
+
+
+def signal_capture_boundary(session_id: str) -> None:
+    """Unblock a preempting capture waiting for the device's transition boundary."""
+    global _accepting_frames
+    if _recording_session_id != session_id or _accepting_frames:
+        return
+    _accepting_frames = True
+    if _boundary_event is not None:
+        _boundary_event.set()
+
+
+async def wait_for_capture_boundary(
+    capture_id: int, timeout_s: float = 0.15
+) -> bool:
+    """Wait until the device signals capture boundary (or timeout), then accept frames.
+
+    Returns ``True`` if the boundary event arrived before timeout (or was
+    already open), ``False`` if it timed out and fell back to accepting frames.
+    """
+    global _accepting_frames
+    if _recording_capture_id != capture_id or _accepting_frames:
+        return True
+    ev = _boundary_event
+    if ev is None:
+        _accepting_frames = True
+        return True
+    try:
+        await asyncio.wait_for(ev.wait(), timeout=timeout_s)
+        return True
+    except asyncio.TimeoutError:
+        if _recording_capture_id == capture_id:
+            _accepting_frames = True
+        return False
 
 
 def is_recording_session(session_id: str) -> bool:
@@ -181,6 +276,13 @@ async def handle_audio_frame(data: bytes, session_id: str) -> None:
             session_id,
             len(data),
             _recording_session_id,
+        )
+        return
+    if not _accepting_frames:
+        logger.debug(
+            "audio_frame session=%s bytes=%d (discarded — awaiting capture boundary)",
+            session_id,
+            len(data),
         )
         return
     if _recording_buffer_frames:

@@ -76,8 +76,23 @@ target_link_libraries(power_save_gate_test
     PRIVATE GTest::gtest_main
 )
 
+add_executable(vad_gate_test
+    test_vad_gate.cc
+    ../main/audio/vad_gate.cc
+)
+
+target_include_directories(vad_gate_test
+    PRIVATE
+        ../main/audio
+)
+
+target_link_libraries(vad_gate_test
+    PRIVATE GTest::gtest_main
+)
+
 include(GoogleTest)
 gtest_discover_tests(mdns_candidate_extract_test)
 gtest_discover_tests(listening_profile_test)
 gtest_discover_tests(touch_gesture_test)
 gtest_discover_tests(power_save_gate_test)
+gtest_discover_tests(vad_gate_test)

@@ -61,6 +61,8 @@ void Protocol::SendStartListening(ListeningMode mode) {
         message += ",\"mode\":\"realtime\"";
     } else if (mode == kListeningModeAutoStop) {
         message += ",\"mode\":\"auto\"";
+    } else if (mode == kListeningModeVadGate) {
+        message += ",\"mode\":\"vad_gate\"";
     } else {
         message += ",\"mode\":\"manual\"";
     }
@@ -70,6 +72,11 @@ void Protocol::SendStartListening(ListeningMode mode) {
 
 void Protocol::SendStopListening() {
     std::string message = "{\"session_id\":\"" + session_id_ + "\",\"type\":\"listen\",\"state\":\"stop\"}";
+    SendText(message);
+}
+
+void Protocol::SendAbortListening() {
+    std::string message = "{\"session_id\":\"" + session_id_ + "\",\"type\":\"listen\",\"state\":\"abort\"}";
     SendText(message);
 }
 

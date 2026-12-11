@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Sequence
+from dataclasses import dataclass
 import json
 import logging
 import os
@@ -19,13 +20,22 @@ import websockets
 import websockets.exceptions
 from websockets.asyncio.server import ServerConnection
 
-from .audio_input_hook import push_audio_capture
+from .audio_input_hook import (
+    notify_audio_abort,
+    push_audio_capture,
+    push_audio_probe,
+)
 from .audio_stream import (
     handle_audio_frame,
     is_recording,
     is_recording_session,
+    is_vad_gate_recording,
+    recording_capture_id,
+    recording_frames_snapshot,
+    signal_capture_boundary,
     start_recording,
     stop_recording,
+    stop_recording_if_capture,
 )
 from .notify_config import (
     DEFAULT_MESSAGE_TEMPLATES,
@@ -46,6 +56,24 @@ ToolCall = tuple[str, dict[str, Any]]
 ToolCallResult = tuple[Any, dict[str, Any] | None]
 
 _SET_AVATAR_TOOL = "self.display.set_avatar"
+# Mid-utterance vad_gate probe frame thresholds (60 ms per Opus frame;
+# firmware bursts 18 pre-roll frames on speech onset, so frame 38 is ~1.2 s
+# into live speech and frame 68 is ~3.0 s into live speech).
+_VAD_PROBE_FRAME_THRESHOLDS: tuple[int, ...] = (38, 68)
+
+
+@dataclass
+class _VadGateProbeState:
+    session_id: str
+    mode: str
+    capture_id: int = 0
+    frame_count: int = 0
+    next_threshold_idx: int = 0
+    in_flight: bool = False
+    matched: bool = False
+    any_probe_sent: bool = False
+    cancelled: bool = False
+    task: asyncio.Task[Any] | None = None
 
 _TOOL_LANES = {
     "self.robot.": "servo",
@@ -55,6 +83,7 @@ _TOOL_LANES = {
     "self.port_c.": "port_c",
     "self.display.": "avatar",
     "self.screen.": "display",
+    "self.audio.": "audio",
     "self.audio_speaker.": "audio",
     "self.camera.": "camera",
     "self.touch.": "touch",
@@ -556,6 +585,7 @@ class ESP32Manager:
         # and protocol details.
         self._audio_hook_url: str = ""
         self._audio_hook_token: str = ""
+        self._audio_hook_probe_enabled: bool = False
         # session_id (when device-driven listen has the recording slot
         # open) or None. Storing the session_id rather than a plain bool
         # lets the per-handler disconnect cleanup confirm it still owns
@@ -564,6 +594,10 @@ class ESP32Manager:
         # session (e.g., a fresh reconnection or an MCP-driven listen()
         # that already took the slot).
         self._device_driven_session_id: str | None = None
+        self._device_driven_capture_id: int | None = None
+        self._device_driven_mode: str = ""
+        self._device_driven_probe_state: _VadGateProbeState | None = None
+        self._audio_push_tasks: set[asyncio.Task[Any]] = set()
         # Fallback lane locks for test fakes that inject connections
         # without a per-device ``_tool_lane_locks`` map. Real
         # ESP32Connection instances carry their own locks.
@@ -572,6 +606,87 @@ class ESP32Manager:
     def set_notify_config(self, notify_config: NotifyConfig) -> None:
         """Replace the startup notification config used for future events."""
         self._notify_config = notify_config
+
+    def _cancel_device_probe(self, *, notify_abort: bool) -> None:
+        st = self._device_driven_probe_state
+        self._device_driven_probe_state = None
+        if st is None:
+            return
+        st.cancelled = True
+        if notify_abort:
+            if st.task is not None and not st.task.done():
+                st.task.cancel()
+            if st.any_probe_sent and self._audio_hook_url:
+                abort_task = asyncio.create_task(
+                    notify_audio_abort(
+                        self._audio_hook_url,
+                        self._audio_hook_token,
+                        session_id=st.session_id,
+                        listen_mode=st.mode,
+                        capture_id=st.capture_id,
+                    )
+                )
+                self._audio_push_tasks.add(abort_task)
+                abort_task.add_done_callback(self._audio_push_tasks.discard)
+
+    def _make_vad_probe_hook(self, probe_state: _VadGateProbeState):
+        def _on_frame(_frame: bytes) -> None:
+            probe_state.frame_count += 1
+            if (
+                probe_state.cancelled
+                or probe_state.matched
+                or probe_state.in_flight
+                or probe_state.capture_id <= 0
+                or not self._audio_hook_url
+            ):
+                return
+            if probe_state.next_threshold_idx >= len(_VAD_PROBE_FRAME_THRESHOLDS):
+                return
+            if probe_state.frame_count < _VAD_PROBE_FRAME_THRESHOLDS[probe_state.next_threshold_idx]:
+                return
+            snapshot = recording_frames_snapshot(probe_state.capture_id)
+            if not snapshot:
+                return
+            probe_state.next_threshold_idx += 1
+            probe_state.in_flight = True
+            probe_state.any_probe_sent = True
+
+            async def _run_probe(frames_copy: list[bytes]) -> None:
+                try:
+                    res = await push_audio_probe(
+                        self._audio_hook_url,
+                        self._audio_hook_token,
+                        frames_copy,
+                        session_id=probe_state.session_id,
+                        listen_mode=probe_state.mode,
+                        capture_id=probe_state.capture_id,
+                        timeout_s=10.0,
+                    )
+                    if (
+                        not probe_state.cancelled
+                        and isinstance(res, dict)
+                        and res.get("matched") is True
+                    ):
+                        probe_state.matched = True
+                except asyncio.CancelledError:
+                    raise
+                finally:
+                    probe_state.in_flight = False
+
+            task = asyncio.create_task(_run_probe(snapshot))
+            probe_state.task = task
+            self._audio_push_tasks.add(task)
+            task.add_done_callback(self._audio_push_tasks.discard)
+
+        return _on_frame
+
+    def clear_device_driven_if_capture(self, capture_id: int) -> None:
+        """Clear device-driven capture metadata when another caller preempts it."""
+        if self._device_driven_capture_id == capture_id:
+            self._cancel_device_probe(notify_abort=True)
+            self._device_driven_session_id = None
+            self._device_driven_capture_id = None
+            self._device_driven_mode = ""
 
     def _sync_default_connection(self) -> None:
         """Refresh ``_connection`` from ``_default_device_id`` / registry."""
@@ -813,16 +928,19 @@ class ESP32Manager:
         vision_token: str = "",
         audio_hook_url: str = "",
         audio_hook_token: str = "",
+        audio_hook_probe_enabled: bool = False,
     ) -> None:
         """Start the WebSocket server for ESP32 connections."""
         self._vision_url = vision_url
         self._vision_token = vision_token
         self._audio_hook_url = audio_hook_url
         self._audio_hook_token = audio_hook_token
+        self._audio_hook_probe_enabled = bool(audio_hook_probe_enabled)
         if audio_hook_url:
             logger.info(
-                "Device-driven listen capture enabled (audio hook %s)",
+                "Device-driven listen capture enabled (audio hook %s, probe=%s)",
                 audio_hook_url,
+                self._audio_hook_probe_enabled,
             )
         logger.info(
             "ESP32 WebSocket server starting on ws://%s:%d "
@@ -843,6 +961,10 @@ class ESP32Manager:
 
     async def stop(self) -> None:
         """Stop the WebSocket server."""
+        self._cancel_device_probe(notify_abort=False)
+        for task in list(self._audio_push_tasks):
+            task.cancel()
+        self._audio_push_tasks.clear()
         # Cancel any pending initialization tasks
         for task in self._init_tasks:
             task.cancel()
@@ -975,20 +1097,16 @@ class ESP32Manager:
                     await self._emit_stackchan_event(data)
 
                 elif msg_type == "listen":
-                    # Device-driven listening start/stop notification
-                    # (wake word, button press, LCD touch — anything
-                    # that calls Application::ToggleChatState /
-                    # WakeWordInvoke / StartListening on the firmware
-                    # side). The MCP-driven listen() tool sends the
-                    # same wire format in the reverse direction and
-                    # already opens its own recording slot via the STT
-                    # orchestrator, so we only act when the device
-                    # initiated the capture AND an audio hook URL is
-                    # configured to receive the result. See
-                    # :mod:`stackchan_mcp.audio_input_hook` for the
-                    # forwarding pipeline.
+                    # Device-driven listening start/stop/abort notification
+                    # (wake word, button press, LCD touch, or passive vad_gate
+                    # capture on the firmware side).
                     state = data.get("state", "")
                     if state == "start":
+                        mode = str(data.get("mode", "") or "")
+                        if mode != "vad_gate":
+                            # Explicit transition to Listening clears any
+                            # preempted vad_gate frame boundary wait.
+                            signal_capture_boundary(session_id)
                         if not self._audio_hook_url:
                             logger.debug(
                                 "device-driven listen.start session=%s "
@@ -997,44 +1115,161 @@ class ESP32Manager:
                                 session_id,
                             )
                         elif is_recording():
-                            # An MCP-driven listen() already owns the
-                            # recording slot; let it complete rather
-                            # than corrupting its buffer.
-                            logger.debug(
-                                "device-driven listen.start session=%s "
-                                "ignored (MCP-driven recording active)",
-                                session_id,
-                            )
+                            if mode != "vad_gate" and is_vad_gate_recording():
+                                # Explicit user capture (touch / button /
+                                # WakeNet) preempts passive vad_gate capture
+                                # without posting the partial vad_gate audio.
+                                old_cid = recording_capture_id()
+                                discarded = stop_recording_if_capture(old_cid)
+                                self.clear_device_driven_if_capture(old_cid)
+                                logger.info(
+                                    "device-driven listen.start mode=%s "
+                                    "preempted vad_gate capture_id=%d "
+                                    "(discarded %d frames)",
+                                    mode,
+                                    old_cid,
+                                    len(discarded) if discarded else 0,
+                                )
+                                capture_id = start_recording(
+                                    session_id,
+                                    owner="device",
+                                    mode=mode,
+                                )
+                                self._device_driven_session_id = session_id
+                                self._device_driven_capture_id = capture_id
+                                self._device_driven_mode = mode
+                                logger.info(
+                                    "device-driven listen started: "
+                                    "session=%s mode=%s capture_id=%d",
+                                    session_id,
+                                    mode,
+                                    capture_id,
+                                )
+                            else:
+                                # An MCP-driven listen() or another explicit
+                                # capture already owns the recording slot; let
+                                # it complete rather than corrupting its buffer.
+                                logger.debug(
+                                    "device-driven listen.start session=%s "
+                                    "mode=%s ignored (recording active)",
+                                    session_id,
+                                    mode,
+                                )
                         else:
-                            start_recording(session_id)
+                            probe_state: _VadGateProbeState | None = None
+                            frame_hook = None
+                            if mode == "vad_gate" and self._audio_hook_probe_enabled:
+                                probe_state = _VadGateProbeState(
+                                    session_id=session_id, mode=mode
+                                )
+                                frame_hook = self._make_vad_probe_hook(probe_state)
+                            capture_id = start_recording(
+                                session_id,
+                                owner="device",
+                                mode=mode,
+                                frame_hook=frame_hook,
+                            )
+                            if probe_state is not None:
+                                probe_state.capture_id = capture_id
                             self._device_driven_session_id = session_id
+                            self._device_driven_capture_id = capture_id
+                            self._device_driven_mode = mode
+                            self._device_driven_probe_state = probe_state
                             logger.info(
                                 "device-driven listen started: "
-                                "session=%s mode=%s",
-                                session_id, data.get("mode", ""),
+                                "session=%s mode=%s capture_id=%d",
+                                session_id,
+                                mode,
+                                capture_id,
+                            )
+                    elif state == "abort":
+                        # Firmware aborted a passive vad_gate capture (e.g.
+                        # interrupted by touch, TTS, or MCP listen()).
+                        # Always signal capture boundary so a preempting MCP
+                        # listen() stops discarding stale frames immediately.
+                        signal_capture_boundary(session_id)
+                        abort_mode = str(data.get("mode", "") or "")
+                        if (
+                            self._device_driven_session_id == session_id
+                            and self._device_driven_capture_id is not None
+                            and (
+                                not abort_mode
+                                and self._device_driven_mode == "vad_gate"
+                                or abort_mode == self._device_driven_mode
+                            )
+                        ):
+                            saved_cid = self._device_driven_capture_id
+                            saved_mode = self._device_driven_mode
+                            self._cancel_device_probe(notify_abort=True)
+                            self._device_driven_session_id = None
+                            self._device_driven_capture_id = None
+                            self._device_driven_mode = ""
+                            discarded = stop_recording_if_capture(saved_cid)
+                            logger.info(
+                                "device-driven listen aborted: "
+                                "session=%s mode=%s capture_id=%d "
+                                "discarded_frames=%d",
+                                session_id,
+                                saved_mode,
+                                saved_cid,
+                                len(discarded) if discarded else 0,
                             )
                     elif state == "stop":
                         if self._device_driven_session_id == session_id:
+                            saved_cid = self._device_driven_capture_id
+                            saved_mode = self._device_driven_mode
+                            self._cancel_device_probe(notify_abort=False)
                             self._device_driven_session_id = None
-                            frames = stop_recording()
-                            logger.info(
-                                "device-driven listen stopped: "
-                                "session=%s frames=%d",
-                                session_id, len(frames),
-                            )
-                            # Push asynchronously so the WebSocket read
-                            # loop is not blocked by the HTTP POST
-                            # round-trip. The task is fire-and-forget;
-                            # failures are logged inside
-                            # push_audio_capture and do not propagate.
-                            asyncio.create_task(
-                                push_audio_capture(
-                                    self._audio_hook_url,
-                                    self._audio_hook_token,
-                                    frames,
-                                    session_id=session_id,
+                            self._device_driven_capture_id = None
+                            self._device_driven_mode = ""
+                            if saved_cid is not None:
+                                frames = stop_recording_if_capture(saved_cid)
+                            elif is_recording_session(session_id):
+                                frames = stop_recording()
+                            else:
+                                frames = None
+                            if frames is not None:
+                                logger.info(
+                                    "device-driven listen stopped: "
+                                    "session=%s mode=%s frames=%d",
+                                    session_id,
+                                    saved_mode,
+                                    len(frames),
                                 )
-                            )
+                                timeout_s = (
+                                    30.0 if saved_mode == "vad_gate" else 10.0
+                                )
+                                push_kwargs: dict[str, Any] = {
+                                    "session_id": session_id,
+                                    "timeout_s": timeout_s,
+                                }
+                                if saved_mode:
+                                    push_kwargs["listen_mode"] = saved_mode
+                                if self._audio_hook_probe_enabled:
+                                    if saved_cid is not None:
+                                        push_kwargs["capture_id"] = saved_cid
+                                    push_kwargs["listen_stage"] = "final"
+                                # Push asynchronously so the WebSocket read
+                                # loop is not blocked by the HTTP POST
+                                # round-trip. Keep a strong reference until
+                                # done so Python 3.11+ GC cannot collect
+                                # long-running (30 s vad_gate) push tasks.
+                                push_task = asyncio.create_task(
+                                    push_audio_capture(
+                                        self._audio_hook_url,
+                                        self._audio_hook_token,
+                                        frames,
+                                        **push_kwargs,
+                                    )
+                                )
+                                self._audio_push_tasks.add(push_task)
+                                push_task.add_done_callback(
+                                    self._audio_push_tasks.discard
+                                )
+                        else:
+                            # Stale stop from a previously preempted vad_gate
+                            # capture also guarantees all prior frames drained.
+                            signal_capture_boundary(session_id)
                     else:
                         logger.debug(
                             "listen message with unknown state=%r "
@@ -1085,22 +1320,23 @@ class ESP32Manager:
             # reconnection or an MCP-driven listen() that took over).
             # The audio_stream layer also tracks the recording session,
             # so we double-check via is_recording_session().
-            if self._device_driven_session_id == session_id and (
-                is_recording_session(session_id)
-            ):
+            if self._device_driven_session_id == session_id:
+                saved_cid = self._device_driven_capture_id
+                self._cancel_device_probe(notify_abort=True)
                 self._device_driven_session_id = None
-                discarded = stop_recording()
+                self._device_driven_capture_id = None
+                self._device_driven_mode = ""
+                discarded: list[bytes] | None = None
+                if saved_cid is not None:
+                    discarded = stop_recording_if_capture(saved_cid)
+                elif is_recording_session(session_id):
+                    discarded = stop_recording()
                 if discarded:
                     logger.warning(
                         "device-driven listen aborted mid-capture: "
                         "session=%s discarded %d frames",
                         session_id, len(discarded),
                     )
-            elif self._device_driven_session_id == session_id:
-                # Our handler thought it owned the slot, but audio_stream
-                # disagrees — clear our local flag without tearing down
-                # the slot, then keep going.
-                self._device_driven_session_id = None
             connection.disconnect()
             async with self._lock:
                 self._unregister_connection(connection, device_id)

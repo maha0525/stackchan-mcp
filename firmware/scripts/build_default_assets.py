@@ -154,9 +154,10 @@ def copy_directory(src, dst):
         return False
 
 
-def process_sr_models(wakenet_model_dirs, multinet_model_dirs, build_dir, assets_dir):
-    """Process SR models (wakenet and multinet) and generate srmodels.bin"""
-    if not wakenet_model_dirs and not multinet_model_dirs:
+def process_sr_models(wakenet_model_dirs, multinet_model_dirs, build_dir, assets_dir, extra_model_dirs=None):
+    """Process SR models (wakenet, multinet, vadnet, nsnet) and generate srmodels.bin"""
+    extra_model_dirs = extra_model_dirs or []
+    if not wakenet_model_dirs and not multinet_model_dirs and not extra_model_dirs:
         return None
     
     # Create SR models build directory
@@ -184,6 +185,14 @@ def process_sr_models(wakenet_model_dirs, multinet_model_dirs, build_dir, assets
             if copy_directory(multinet_model_dir, multinet_dst):
                 models_processed += 1
                 print(f"Added multinet model: {multinet_name}")
+
+    # Copy additional AFE SR models (vadnet / nsnet) if available
+    for extra_model_dir in extra_model_dirs:
+        extra_name = os.path.basename(extra_model_dir)
+        extra_dst = os.path.join(sr_models_build_dir, extra_name)
+        if copy_directory(extra_model_dir, extra_dst):
+            models_processed += 1
+            print(f"Added AFE SR model: {extra_name}")
     
     if models_processed == 0:
         print("Warning: No SR models were successfully processed")
@@ -528,6 +537,53 @@ def read_multinet_from_sdkconfig(sdkconfig_path):
     return models
 
 
+def read_vadnet_from_sdkconfig(sdkconfig_path):
+    """Read neural VADNet models selected in sdkconfig."""
+    if not os.path.exists(sdkconfig_path):
+        return []
+    models = []
+    with io.open(sdkconfig_path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith('#'):
+                continue
+            if line == 'CONFIG_SR_VADN_VADNET1_MEDIUM=y':
+                models.append('vadnet1_medium')
+    return models
+
+
+def read_nsnet_from_sdkconfig(sdkconfig_path):
+    """Read neural NSNet models selected in sdkconfig."""
+    if not os.path.exists(sdkconfig_path):
+        return []
+    models = []
+    with io.open(sdkconfig_path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith('#'):
+                continue
+            if line == 'CONFIG_SR_NSN_NSNET1=y':
+                models.append('nsnet1')
+            elif line == 'CONFIG_SR_NSN_NSNET2=y':
+                models.append('nsnet2')
+    return models
+
+
+def get_sr_subdir_model_paths(model_names, esp_sr_model_path, subdir):
+    """Resolve ESP-SR model directories under ``<esp_sr_model_path>/<subdir>/``."""
+    paths = []
+    if not esp_sr_model_path or not model_names:
+        return paths
+    base_dir = os.path.join(esp_sr_model_path, subdir)
+    for model_name in model_names:
+        model_dir = os.path.join(base_dir, model_name)
+        if os.path.isdir(model_dir):
+            paths.append(model_dir)
+        else:
+            print(f"Warning: SR model directory not found: {model_dir}")
+    return paths
+
+
 def read_wake_word_type_from_sdkconfig(sdkconfig_path):
     """
     Read wake word type configuration from sdkconfig
@@ -747,10 +803,11 @@ def get_emoji_collection_path(default_emoji_collection, xiaozhi_fonts_path, proj
     return None
 
 
-def build_assets_integrated(wakenet_model_paths, multinet_model_paths, text_font_path, emoji_collection_path, extra_files_path, output_path, multinet_model_info=None):
+def build_assets_integrated(wakenet_model_paths, multinet_model_paths, text_font_path, emoji_collection_path, extra_files_path, output_path, multinet_model_info=None, extra_sr_model_paths=None):
     """
     Build assets using integrated functions (no external dependencies)
     """
+    extra_sr_model_paths = extra_sr_model_paths or []
     # Create temporary build directory
     temp_build_dir = os.path.join(os.path.dirname(output_path), "temp_build")
     assets_dir = os.path.join(temp_build_dir, "assets")
@@ -765,7 +822,17 @@ def build_assets_integrated(wakenet_model_paths, multinet_model_paths, text_font
         print("Starting to build assets...")
         
         # Process each component
-        srmodels = process_sr_models(wakenet_model_paths, multinet_model_paths, temp_build_dir, assets_dir) if (wakenet_model_paths or multinet_model_paths) else None
+        srmodels = (
+            process_sr_models(
+                wakenet_model_paths,
+                multinet_model_paths,
+                temp_build_dir,
+                assets_dir,
+                extra_model_dirs=extra_sr_model_paths,
+            )
+            if (wakenet_model_paths or multinet_model_paths or extra_sr_model_paths)
+            else None
+        )
         text_font = process_text_font(text_font_path, assets_dir) if text_font_path else None
         emoji_collection = process_emoji_collection(emoji_collection_path, assets_dir) if emoji_collection_path else None
         extra_files = process_extra_files(extra_files_path, assets_dir) if extra_files_path else None
@@ -844,10 +911,13 @@ def main():
     # Read SR models from sdkconfig
     wakenet_model_names = read_wakenet_from_sdkconfig(args.sdkconfig)
     multinet_model_names = read_multinet_from_sdkconfig(args.sdkconfig)
+    vadnet_model_names = read_vadnet_from_sdkconfig(args.sdkconfig)
+    nsnet_model_names = read_nsnet_from_sdkconfig(args.sdkconfig)
     
     # Apply wake word logic to decide which models to package
     wakenet_model_paths = []
     multinet_model_paths = []
+    extra_sr_model_paths = []
     
     # 1. Only package wakenet models if USE_ESP_WAKE_WORD=y or USE_AFE_WAKE_WORD=y
     if wake_word_config['use_esp_wake_word'] or wake_word_config['use_afe_wake_word']:
@@ -866,12 +936,21 @@ def main():
         multinet_model_paths = get_multinet_model_paths(multinet_model_names, args.esp_sr_model_path)
     elif multinet_model_names:
         print(f"  Note: Found multinet models {multinet_model_names} but USE_CUSTOM_WAKE_WORD is disabled, skipping")
+
+    # 4. Package neural VADNet / NSNet models for AfeAudioProcessor if selected in sdkconfig
+    vadnet_model_paths = get_sr_subdir_model_paths(vadnet_model_names, args.esp_sr_model_path, "vadnet_model")
+    nsnet_model_paths = get_sr_subdir_model_paths(nsnet_model_names, args.esp_sr_model_path, "nsnet_model")
+    extra_sr_model_paths = vadnet_model_paths + nsnet_model_paths
     
     # Print model information (only for models that will actually be packaged)
     if wakenet_model_paths:
         print(f"  wakenet models: {', '.join(wakenet_model_names)} (will be packaged)")
     if multinet_model_paths:
         print(f"  multinet models: {', '.join(multinet_model_names)} (will be packaged)")
+    if vadnet_model_paths:
+        print(f"  vadnet models: {', '.join(vadnet_model_names)} (will be packaged)")
+    if nsnet_model_paths:
+        print(f"  nsnet models: {', '.join(nsnet_model_names)} (will be packaged)")
     
     # Get text font path if needed
     text_font_path = get_text_font_path(args.builtin_text_font, args.xiaozhi_fonts_path)
@@ -911,7 +990,7 @@ def main():
         print(f"  wake word threshold: {custom_wake_word_config['threshold']}")
     
     # Check if we have anything to build
-    if not wakenet_model_paths and not multinet_model_paths and not text_font_path and not emoji_collection_path and not extra_files_path and not multinet_model_info:
+    if not wakenet_model_paths and not multinet_model_paths and not extra_sr_model_paths and not text_font_path and not emoji_collection_path and not extra_files_path and not multinet_model_info:
         print("Warning: No assets to build (no SR models, text font, emoji collection, extra files, or custom wake word)")
         # Create an empty assets.bin file
         os.makedirs(os.path.dirname(args.output), exist_ok=True)
@@ -922,7 +1001,8 @@ def main():
     
     # Build the assets
     success = build_assets_integrated(wakenet_model_paths, multinet_model_paths, text_font_path, emoji_collection_path, 
-                                     extra_files_path, args.output, multinet_model_info)
+                                     extra_files_path, args.output, multinet_model_info,
+                                     extra_sr_model_paths=extra_sr_model_paths)
     
     if not success:
         sys.exit(1)

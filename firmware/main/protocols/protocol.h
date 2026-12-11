@@ -7,12 +7,20 @@
 #include <chrono>
 #include <vector>
 
+enum class AudioPacketKind : uint8_t {
+    kAudioData = 0,
+    kVadGateStart,
+    kVadGateStop,
+};
+
 struct AudioStreamPacket {
     int sample_rate = 0;
     int frame_duration = 0;
     uint32_t timestamp = 0;
-    // Local-only marker used before transport serialization.
+    // Local-only markers used before transport serialization.
     uint32_t raw_capture_generation = 0;
+    uint32_t vad_gate_generation = 0;
+    AudioPacketKind kind = AudioPacketKind::kAudioData;
     std::vector<uint8_t> payload;
 };
 
@@ -40,7 +48,10 @@ enum AbortReason {
 enum ListeningMode {
     kListeningModeAutoStop,
     kListeningModeManualStop,
-    kListeningModeRealtime // 需要 AEC 支持
+    kListeningModeRealtime, // 需要 AEC 支持
+    // Wire-only mode passed to SendStartListening() for local VAD-gated
+    // passive capture. Never stored in Application::listening_mode_.
+    kListeningModeVadGate
 };
 
 class Protocol {
@@ -82,6 +93,7 @@ public:
     virtual void SendWakeWordDetected(const std::string& wake_word);
     virtual void SendStartListening(ListeningMode mode);
     virtual void SendStopListening();
+    virtual void SendAbortListening();
     virtual void SendAbortSpeaking(AbortReason reason);
     virtual void SendMcpMessage(const std::string& message);
 
