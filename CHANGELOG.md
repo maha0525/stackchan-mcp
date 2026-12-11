@@ -30,8 +30,31 @@ documented-only.
 
 ## [Unreleased]
 
+### Firmware
+
+- Add NVS-backed 3-way idle wake mode (`wakenet` default / `vad_gate` / `off`)
+  controlled via MCP tools `self.audio.get_wake_mode` and
+  `self.audio.set_wake_mode`, along with runtime-configurable NVS-persisted
+  `silence_timeout_ms` (300..3000 ms, default 900 ms) and `max_capture_ms`
+  (5000..60000 ms, default 15000 ms). In `vad_gate` mode the device stays idle
+  with zero Opus encoding and zero Wi-Fi transmission during silence, then
+  streams local AFE VAD-gated speech with 1080 ms pre-roll using
+  `{"type":"listen","state":"start","mode":"vad_gate"}` / `stop` / `abort`
+  and non-blocking post-TTS echo guard.
+- Bundle `vadnet1_medium` and `nsnet2` into `srmodels.bin` for ESP32-S3 builds
+  so AFE VAD and noise suppression run in `vad_gate` mode.
+
 ### Gateway
 
+- Add `X-StackChan-Listen-Mode` header forwarding in `push_audio_capture`,
+  opt-in mid-utterance `vad_gate` probes (`STACKCHAN_AUDIO_HOOK_PROBE=1` with
+  `X-StackChan-Listen-Stage: probe|final|abort` and `X-StackChan-Capture-Id`),
+  `listen.abort` handling without HTTP POST, and passive `vad_gate` recording
+  slot preemption with monotonic `capture_id` and event-boundary sync for both
+  explicit device captures (touch/button/WakeNet) and MCP `listen()`.
+- Expose `get_wake_mode` and `set_wake_mode` (including optional
+  `silence_timeout_ms` and `max_capture_ms`, on the `"audio"` lane) MCP tools
+  in `stdio_server`.
 - Add `upgrade_firmware(firmware_path)` to flash a local `xiaozhi.bin` over
   Wi-Fi without USB. Before contacting the device the gateway checks the
   image (ESP32-S3 app image, project `xiaozhi`, board name, appended

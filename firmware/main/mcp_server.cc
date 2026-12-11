@@ -62,6 +62,79 @@ void McpServer::AddCommonTools() {
             codec->SetOutputVolume(properties["volume"].value<int>());
             return true;
         });
+
+    AddTool("self.audio.get_wake_mode",
+        "Get the NVS-backed idle wake standby mode ('wakenet', 'vad_gate', or 'off') "
+        "and VAD gate timing settings (silence_timeout_ms, max_capture_ms).",
+        PropertyList(),
+        [](const PropertyList&) -> ReturnValue {
+            auto& app = Application::GetInstance();
+            cJSON* root = cJSON_CreateObject();
+            cJSON_AddStringToObject(root, "mode", WakeModeToString(app.GetWakeMode()));
+#if CONFIG_USE_AUDIO_PROCESSOR
+            cJSON_AddBoolToObject(root, "vad_gate_supported", true);
+#else
+            cJSON_AddBoolToObject(root, "vad_gate_supported", false);
+#endif
+            cJSON_AddNumberToObject(root, "silence_timeout_ms", app.GetVadSilenceTimeoutMs());
+            cJSON_AddNumberToObject(root, "max_capture_ms", app.GetVadMaxCaptureMs());
+            return root;
+        });
+
+    AddTool("self.audio.set_wake_mode",
+        "Set the idle wake standby mode ('wakenet', 'vad_gate', or 'off') and optional "
+        "VAD gate timing settings (silence_timeout_ms: 300..3000, max_capture_ms: 5000..60000). "
+        "Persists in NVS and takes effect immediately.",
+        PropertyList({
+            Property("mode", kPropertyTypeString),
+            Property("silence_timeout_ms", kPropertyTypeInteger,
+                     kVadGateDefaultSilenceTimeoutMs,
+                     kVadGateMinSilenceTimeoutMs,
+                     kVadGateMaxSilenceTimeoutMs),
+            Property("max_capture_ms", kPropertyTypeInteger,
+                     kVadGateDefaultMaxCaptureMs,
+                     kVadGateMinMaxCaptureMs,
+                     kVadGateMaxMaxCaptureMs)
+        }),
+        [](const PropertyList& properties) -> ReturnValue {
+            std::string raw_mode = properties["mode"].value<std::string>();
+            WakeMode parsed = WakeMode::kWakeNet;
+            cJSON* root = cJSON_CreateObject();
+            if (!ParseWakeMode(raw_mode, &parsed)) {
+                cJSON_AddBoolToObject(root, "ok", false);
+                cJSON_AddStringToObject(root, "error", "mode must be 'wakenet', 'vad_gate', or 'off'");
+                return root;
+            }
+#if !CONFIG_USE_AUDIO_PROCESSOR
+            if (parsed == WakeMode::kVadGate) {
+                cJSON_AddBoolToObject(root, "ok", false);
+                cJSON_AddStringToObject(root, "error", "vad_gate requires CONFIG_USE_AUDIO_PROCESSOR");
+                return root;
+            }
+#endif
+            auto& app = Application::GetInstance();
+            bool update_silence = properties["silence_timeout_ms"].was_provided();
+            bool update_max_cap = properties["max_capture_ms"].was_provided();
+            if (update_silence || update_max_cap) {
+                int new_silence = update_silence
+                    ? properties["silence_timeout_ms"].value<int>()
+                    : app.GetVadSilenceTimeoutMs();
+                int new_max_cap = update_max_cap
+                    ? properties["max_capture_ms"].value<int>()
+                    : app.GetVadMaxCaptureMs();
+                app.SetVadGateTimingMs(new_silence, new_max_cap);
+            }
+            if (parsed != app.GetWakeMode() || (!update_silence && !update_max_cap)) {
+                app.SetWakeMode(parsed);
+            }
+            cJSON_AddBoolToObject(root, "ok", true);
+            cJSON_AddStringToObject(root, "mode", WakeModeToString(parsed));
+            cJSON_AddNumberToObject(root, "silence_timeout_ms", app.GetVadSilenceTimeoutMs());
+            cJSON_AddNumberToObject(root, "max_capture_ms", app.GetVadMaxCaptureMs());
+            cJSON_AddStringToObject(root, "takes_effect", "immediate");
+            cJSON_AddStringToObject(root, "persistence", "nvs");
+            return root;
+        });
     
     auto backlight = board.GetBacklight();
     if (backlight) {

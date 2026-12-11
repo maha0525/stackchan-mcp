@@ -10,6 +10,7 @@
 #include <vector>
 #include <functional>
 #include <mutex>
+#include <atomic>
 
 #include "audio_processor.h"
 #include "audio_codec.h"
@@ -38,8 +39,10 @@ private:
     AudioCodec* codec_ = nullptr;
     int frame_samples_ = 0;
     bool is_speaking_ = false;
+    std::atomic<uint32_t> run_generation_{0};
     std::vector<int16_t> input_buffer_;
     std::mutex input_buffer_mutex_;
+    std::mutex output_mutex_;
     std::vector<int16_t> output_buffer_;
 
     void AudioProcessorTask();

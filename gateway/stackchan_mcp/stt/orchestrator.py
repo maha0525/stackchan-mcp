@@ -41,9 +41,12 @@ from typing import TYPE_CHECKING, Any, Literal
 from ..audio_stream import (
     capture_lock,
     is_recording,
+    is_vad_gate_recording,
+    recording_capture_id,
     recording_owner,
     start_recording,
-    stop_recording,
+    stop_recording_if_capture,
+    wait_for_capture_boundary,
 )
 from .audio_utils import DEVICE_FRAME_DURATION_MS, DEVICE_SAMPLE_RATE, decode_opus_frames
 from .base import EngineRegistry, get_registry
@@ -506,7 +509,11 @@ async def listen_and_transcribe(
         # listen acquisitions, but the device-driven path acquires the
         # slot from esp32_client without going through lock_ctx, so this
         # check is the cross-source guard.
-        if is_recording():
+        # Pre-check before motion setup: reject beat_mode or explicit
+        # device-driven captures immediately (do NOT preempt vad_gate here,
+        # because `_begin_listen_motion` awaits 1-3 device MCP round-trips
+        # during which another capture could claim a freed slot).
+        if is_recording() and not is_vad_gate_recording():
             owner = recording_owner()
             if _is_beat_mode_owner(owner):
                 raise RuntimeError(
@@ -525,10 +532,52 @@ async def listen_and_transcribe(
                 gateway, motion, look_up_pitch, device_id
             )
 
+            # Atomic slot check & vad_gate preemption right before
+            # start_recording() with zero awaits in between, closing any race
+            # window while `_begin_listen_motion` was in flight.
+            preempted_vad_gate = False
+            if is_recording():
+                owner = recording_owner()
+                if _is_beat_mode_owner(owner):
+                    raise RuntimeError(
+                        "beat mode is already using the device microphone; stop "
+                        "beat mode before calling listen()"
+                    )
+                if is_vad_gate_recording():
+                    old_cid = recording_capture_id()
+                    discarded = stop_recording_if_capture(old_cid)
+                    clear_fn = getattr(
+                        gateway.esp32, "clear_device_driven_if_capture", None
+                    )
+                    if clear_fn is not None:
+                        clear_fn(old_cid)
+                    logger.info(
+                        "MCP listen() preempted passive vad_gate capture "
+                        "(capture_id=%d discarded_frames=%d)",
+                        old_cid,
+                        len(discarded) if discarded else 0,
+                    )
+                    preempted_vad_gate = True
+                else:
+                    raise RuntimeError(
+                        "audio_stream recording slot is already held "
+                        "(device-driven capture in progress); MCP listen() "
+                        "declined to avoid clobbering the active buffer"
+                    )
+
             # Switch the audio_stream module into recording mode BEFORE
             # sending listen.start so we don't drop the first frame the
             # device emits the moment it lands in kDeviceStateListening.
-            start_recording(session_id)
+            # When preempting a passive vad_gate capture, hold frame
+            # acceptance until the device signals listen.abort /
+            # listen.start (or bounded timeout) so stale in-flight
+            # vad_gate frames cannot bleed into this capture.
+            capture_id = start_recording(
+                session_id,
+                owner="listen",
+                mode="manual",
+                accepting_frames=not preempted_vad_gate,
+            )
             listen_start_sent = False
             try:
                 try:
@@ -541,11 +590,14 @@ async def listen_and_transcribe(
                         f"Device disconnected before listen.start: {exc}"
                     ) from exc
 
-                # Wait for the firmware's state machine to land in
-                # kDeviceStateListening before we start counting the
-                # capture window (same rationale as the TTS pipeline's
-                # ``TTS_START_TRANSITION_DELAY_S``).
-                await asyncio.sleep(LISTEN_START_TRANSITION_DELAY_S)
+                if preempted_vad_gate:
+                    await wait_for_capture_boundary(capture_id, timeout_s=0.15)
+                else:
+                    # Wait for the firmware's state machine to land in
+                    # kDeviceStateListening before we start counting the
+                    # capture window (same rationale as the TTS pipeline's
+                    # ``TTS_START_TRANSITION_DELAY_S``).
+                    await asyncio.sleep(LISTEN_START_TRANSITION_DELAY_S)
 
                 await asyncio.sleep(duration_ms / 1000.0)
             finally:
@@ -585,7 +637,7 @@ async def listen_and_transcribe(
                         logger.warning(
                             "best-effort listen.stop failed: %s", exc
                         )
-                frames = stop_recording()
+                frames = stop_recording_if_capture(capture_id) or []
 
             frame_count = len(frames)
             if frame_count == 0:

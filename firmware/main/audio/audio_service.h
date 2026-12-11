@@ -24,6 +24,7 @@
 #include "audio_processor.h"
 #include "processors/audio_debugger.h"
 #include "wake_word.h"
+#include "vad_gate.h"
 #include "protocol.h"
 #include "ogg_demuxer.h"
 
@@ -40,6 +41,7 @@
 
 #define OPUS_FRAME_DURATION_MS 60
 #define MAX_ENCODE_TASKS_IN_QUEUE 2
+#define MAX_VAD_GATE_ENCODE_TASKS 48
 #define MAX_PLAYBACK_TASKS_IN_QUEUE 2
 #define MAX_DECODE_PACKETS_IN_QUEUE (2400 / OPUS_FRAME_DURATION_MS)
 #define MAX_SEND_PACKETS_IN_QUEUE (2400 / OPUS_FRAME_DURATION_MS)
@@ -83,6 +85,7 @@ struct AudioServiceCallbacks {
     std::function<void(const std::string&)> on_wake_word_detected;
     std::function<void(bool)> on_vad_change;
     std::function<void(void)> on_audio_testing_queue_full;
+    std::function<void(uint32_t)> on_vad_gate_abort;
 };
 
 
@@ -90,6 +93,9 @@ enum AudioTaskType {
     kAudioTaskTypeEncodeToSendQueue,
     kAudioTaskTypeEncodeToTestingQueue,
     kAudioTaskTypeDecodeToPlaybackQueue,
+    kAudioTaskTypeVadGateStart,
+    kAudioTaskTypeVadGateEncode,
+    kAudioTaskTypeVadGateEnd,
 };
 
 struct RawCaptureFrame {
@@ -102,6 +108,7 @@ struct AudioTask {
     std::unique_ptr<RawCaptureFrame> raw_capture_frame;
     uint32_t timestamp = 0;
     uint32_t raw_capture_generation = 0;
+    uint32_t vad_gate_generation = 0;
 };
 
 struct DebugStatistics {
@@ -124,14 +131,23 @@ public:
     const std::string& GetLastWakeWord() const;
     bool IsVoiceDetected() const { return voice_detected_; }
     bool IsIdle();
+    bool IsPlaybackBusy();
+    int64_t MsSinceLastOutput() const;
     void WaitForPlaybackQueueEmpty();
     bool IsWakeWordRunning() const { return xEventGroupGetBits(event_group_) & AS_EVENT_WAKE_WORD_RUNNING; }
     bool IsAudioProcessorRunning() const { return xEventGroupGetBits(event_group_) & AS_EVENT_AUDIO_PROCESSOR_RUNNING; }
+    bool IsVadGateMode() const { return vad_gate_mode_.load(std::memory_order_acquire); }
     bool IsRawCaptureRunning() const { return xEventGroupGetBits(event_group_) & AS_EVENT_RAW_CAPTURE_RUNNING; }
     bool IsAfeWakeWord();
 
     void EnableWakeWordDetection(bool enable);
     void EnableVoiceProcessing(bool enable);
+    void EnableVadGateProcessing(bool enable);
+    void AbortVadGateCapture();
+    void FailCloseVadGate(bool enter_wait_silence);
+    void SetVadGateCanTrigger(bool can_trigger);
+    void SetVadGateGuardMs(int64_t guard_ms);
+    void SetVadGateTimingMs(int silence_timeout_ms, int max_capture_ms);
     void EnableRawCapture(bool enable);
     void EnableAudioTesting(bool enable);
     void EnableDeviceAec(bool enable);
@@ -181,12 +197,28 @@ private:
     std::deque<std::unique_ptr<AudioStreamPacket>> audio_send_queue_;
     std::deque<std::unique_ptr<AudioStreamPacket>> audio_testing_queue_;
     std::deque<std::unique_ptr<AudioTask>> audio_encode_queue_;
+    std::deque<std::unique_ptr<AudioTask>> vad_gate_encode_queue_;
     std::deque<std::unique_ptr<AudioTask>> audio_playback_queue_;
     std::mutex raw_capture_mutex_;
     std::atomic<uint32_t> raw_capture_generation_{0};
     std::unique_ptr<std::vector<int16_t>> raw_capture_buffer_;
     size_t raw_capture_buffer_samples_ = 0;
     std::unique_ptr<std::deque<std::unique_ptr<RawCaptureFrame>>> raw_capture_free_frames_;
+
+    // Local VAD-gated capture (non-blocking pre-roll + FIFO generation queue)
+    std::mutex vad_gate_mutex_;
+    VadGate vad_gate_;
+    bool vad_gate_speech_ = false;
+    std::atomic<bool> vad_gate_mode_{false};
+    std::atomic<bool> vad_gate_can_trigger_{false};
+    std::atomic<uint32_t> vad_gate_generation_{0};
+    std::atomic<int64_t> vad_gate_guard_until_us_{0};
+    static constexpr int64_t kVadGatePostTtsGuardMs = 500;
+
+    // Playback state tracking (non-blocking post-TTS guard)
+    std::atomic<bool> playback_active_{false};
+    std::atomic<bool> decoding_active_{false};
+    std::atomic<int64_t> last_output_time_us_{0};
     // For server AEC
     std::deque<uint32_t> timestamp_queue_;
 
@@ -210,6 +242,8 @@ private:
     void AllocateRawCaptureStorage();
     void ReleaseRawCaptureStorage();
     void DropRawCaptureQueuedDataLocked();
+    void DropVadGateQueuedDataLocked();
+    void HandleVadGateFrame(std::vector<int16_t>&& pcm);
     void ResetRawCaptureBuffer();
     void PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t>&& pcm);
     void SetDecodeSampleRate(int sample_rate, int frame_duration);

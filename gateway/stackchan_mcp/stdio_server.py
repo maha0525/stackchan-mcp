@@ -1172,6 +1172,14 @@ async def _dispatch_mcp_tool(
             "self.robot.set_touch_sensor_enabled",
             arguments,
         ),
+        "get_wake_mode": (
+            "self.audio.get_wake_mode",
+            {},
+        ),
+        "set_wake_mode": (
+            "self.audio.set_wake_mode",
+            {k: v for k, v in arguments.items() if v is not None},
+        ),
         "set_avatar": (
             "self.display.set_avatar",
             arguments,
@@ -2058,6 +2066,62 @@ def create_server(notify_config: NotifyConfig | None = None) -> StackChanServer:
                         },
                     },
                     "required": ["enabled"],
+                },
+            ),
+            Tool(
+                name="get_wake_mode",
+                description=(
+                    "Read the device's NVS-backed idle wake-detection mode "
+                    "('wakenet', 'vad_gate', or 'off') and VAD gate timing "
+                    "settings (silence_timeout_ms, max_capture_ms)."
+                ),
+                inputSchema={"type": "object", "properties": {}},
+            ),
+            Tool(
+                name="set_wake_mode",
+                description=(
+                    "Switch the device's idle wake-detection mode at runtime "
+                    "and persist it in NVS. 'wakenet' uses on-device WakeNet; "
+                    "'vad_gate' keeps the device idle and streams only local "
+                    "AFE VAD-detected utterances with pre-roll (mode='vad_gate') "
+                    "for host-side wake-word detection; 'off' disables idle "
+                    "voice triggering (touch / button / MCP listen still work). "
+                    "Optional silence_timeout_ms and max_capture_ms configure "
+                    "VAD gate timing in NVS immediately without restarting AFE."
+                ),
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "mode": {
+                            "type": "string",
+                            "enum": ["wakenet", "vad_gate", "off"],
+                            "description": (
+                                "Wake mode: 'wakenet' (default), 'vad_gate', "
+                                "or 'off'."
+                            ),
+                        },
+                        "silence_timeout_ms": {
+                            "type": "integer",
+                            "minimum": 300,
+                            "maximum": 3000,
+                            "description": (
+                                "Optional VAD gate end-of-speech silence "
+                                "timeout in milliseconds (300..3000, default "
+                                "900). Persisted in NVS and applied immediately."
+                            ),
+                        },
+                        "max_capture_ms": {
+                            "type": "integer",
+                            "minimum": 5000,
+                            "maximum": 60000,
+                            "description": (
+                                "Optional VAD gate maximum continuous capture "
+                                "duration in milliseconds (5000..60000, default "
+                                "15000). Persisted in NVS and applied immediately."
+                            ),
+                        },
+                    },
+                    "required": ["mode"],
                 },
             ),
             Tool(

@@ -15,6 +15,7 @@
 #include "protocol.h"
 #include "ota.h"
 #include "audio_service.h"
+#include "vad_gate.h"
 #include "listening_profile.h"
 #include "device_state.h"
 #include "device_state_machine.h"
@@ -33,6 +34,7 @@
 #define MAIN_EVENT_START_LISTENING      (1 << 10)
 #define MAIN_EVENT_STOP_LISTENING       (1 << 11)
 #define MAIN_EVENT_STATE_CHANGED        (1 << 12)
+#define MAIN_EVENT_VAD_GATE_TICK        (1 << 13)
 
 
 enum AecMode {
@@ -122,6 +124,11 @@ public:
     void SendJsonString(const std::string& json_str);
     void SetAecMode(AecMode mode);
     AecMode GetAecMode() const { return aec_mode_; }
+    WakeMode GetWakeMode() const { return wake_mode_.load(std::memory_order_acquire); }
+    void SetWakeMode(WakeMode mode);
+    int GetVadSilenceTimeoutMs() const { return vad_silence_timeout_ms_.load(std::memory_order_acquire); }
+    int GetVadMaxCaptureMs() const { return vad_max_capture_ms_.load(std::memory_order_acquire); }
+    void SetVadGateTimingMs(int silence_timeout_ms, int max_capture_ms);
     void PlaySound(const std::string_view& sound);
     AudioService& GetAudioService() { return audio_service_; }
     
@@ -141,8 +148,16 @@ private:
     std::unique_ptr<Protocol> protocol_;
     EventGroupHandle_t event_group_ = nullptr;
     esp_timer_handle_t clock_timer_handle_ = nullptr;
+    esp_timer_handle_t vad_gate_resume_timer_ = nullptr;
     DeviceStateMachine state_machine_;
+    DeviceState prev_state_ = kDeviceStateUnknown;
     ListeningMode listening_mode_ = kListeningModeAutoStop;
+    std::atomic<WakeMode> wake_mode_{WakeMode::kWakeNet};
+    std::atomic<int> vad_silence_timeout_ms_{kVadGateDefaultSilenceTimeoutMs};
+    std::atomic<int> vad_max_capture_ms_{kVadGateDefaultMaxCaptureMs};
+    bool vad_gate_stream_open_ = false;
+    uint32_t vad_gate_open_gen_ = 0;
+    bool vad_gate_resume_pending_ = false;
     std::atomic<ListeningProfile> pending_listening_profile_{kListeningProfileVoice};
     std::atomic<uint32_t> pending_listening_generation_{0};
     std::atomic<uint32_t> listening_request_generation_{0};
@@ -169,6 +184,12 @@ private:
     void HandleNetworkDisconnectedEvent();
     void HandleActivationDoneEvent();
     void HandleWakeWordDetectedEvent();
+    void HandleVadGateTickEvent();
+    void AbortVadGateCapture(bool send_abort);
+    void StartVadGateResumeTimer();
+    void StopVadGateResumeTimer();
+    void ReconcileIdleWakeMode(bool from_listening);
+    void UpdateVadGateTriggerState();
     uint32_t BeginListeningRequest(ListeningProfile profile);
     void InvalidatePendingListeningRequest();
     bool IsListeningRequestCurrent(uint32_t generation) const;
