@@ -43,6 +43,11 @@ documented-only.
   and non-blocking post-TTS echo guard.
 - Bundle `vadnet1_medium` and `nsnet2` into `srmodels.bin` for ESP32-S3 builds
   so AFE VAD and noise suppression run in `vad_gate` mode.
+- Add non-destructive `self.led.pulse(r, g, b, duration_ms=400)` and
+  dedicated status LED indicator engine (`self.led.get_indicator_config`,
+  `self.led.set_indicator_config`, `self.led.set_indicator`) with NVS-backed
+  12-bit LED zone masking, local state bindings (VAD sensing / listening /
+  speaking), and on-device blink / breathe animations on `MainTask`.
 
 ### Gateway
 
@@ -55,6 +60,8 @@ documented-only.
 - Expose `get_wake_mode` and `set_wake_mode` (including optional
   `silence_timeout_ms` and `max_capture_ms`, on the `"audio"` lane) MCP tools
   in `stdio_server`.
+- Expose `pulse_leds`, `get_led_indicator_config`, `set_led_indicator_config`,
+  and `set_led_indicator` (on the `"led"` lane) MCP tools in `stdio_server`.
 - Add `upgrade_firmware(firmware_path)` to flash a local `xiaozhi.bin` over
   Wi-Fi without USB. Before contacting the device the gateway checks the
   image (ESP32-S3 app image, project `xiaozhi`, board name, appended

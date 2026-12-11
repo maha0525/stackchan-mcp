@@ -10,6 +10,7 @@
 #include "settings.h"
 #include "touch_gesture.h"
 #include "power_save_gate.h"
+#include "led/led_indicator.h"
 #include "led_strip.h"
 // Issue #79: servo driver is selectable at build time via Kconfig.
 //   - CONFIG_STACKCHAN_SERVO_SCSCL  (default): GPL-3.0 SCServo_lib
@@ -56,6 +57,7 @@ static inline bool ServoWritePosOk(int r) { return r > 0; }
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -3370,7 +3372,9 @@ private:
             (now_ms - listening_started_ms) > LISTEN_TIMEOUT_MS) {
             ESP_LOGI(TAG, "Listening timeout reached (%d ms) -> StopListening",
                      (int)(now_ms - listening_started_ms));
-            SetAllRgbLeds(0, 0, 0);
+            if (!IsLedIndicatorEnabled()) {
+                app.Schedule([this]() { SetAllRgbLeds(0, 0, 0); });
+            }
             app.StopListening();
             listening_started_ms = 0;
         }
@@ -3432,28 +3436,19 @@ private:
                 // 外部 hook へ POST できる。Vessel UX として「タッチで listen
                 // 開始 → 発話 → タッチで送信」を成立させるための fork 専用分岐。
                 if (app.GetDeviceState() == kDeviceStateListening) {
-                    // 録音終了のフィードバック (= 全 LED 消灯)。 デバッグ目的、
-                    // MCP self.led.set_* 経由で上書き可能。
-                    SetAllRgbLeds(0, 0, 0);
+                    // When dedicated status indicator mode is enabled,
+                    // HandleStateChangedEvent drives the status LED zone on
+                    // MainTask without disturbing base LEDs. In legacy mode,
+                    // schedule the clear onto MainTask to avoid I2C contention
+                    // with ESP_TIMER_TASK.
+                    if (!IsLedIndicatorEnabled()) {
+                        app.Schedule([this]() { SetAllRgbLeds(0, 0, 0); });
+                    }
                     app.StopListening();
                 } else {
-                    // listening 開始は ToggleChatState ではなく StartListening
-                    // を使う。 ToggleChatState 経由は SetListeningMode に
-                    // GetDefaultListeningMode() (= AutoStop) を渡すため、
-                    // ペルソナ発話終了 (tts.stop) の Schedule 内で device が
-                    // 自動的に Listening 状態に再復帰してしまい (= xiaozhi の
-                    // 連続会話モデル、 application.cc:565)、 「タッチ駆動」 が
-                    // 破綻する (= 次のタッチが listen.stop 経路に入って即送信)。
-                    // StartListening 経由は HandleStartListeningEvent で
-                    // SetListeningMode(ManualStop) を強制するので、 tts.stop 後
-                    // は Idle に留まり、 次のタッチで明示的に listen 開始する
-                    // Vessel UX が成立する。 Idle 以外 (Speaking 等) でも
-                    // HandleStartListeningEvent が AbortSpeaking → ManualStop で
-                    // 適切に処理する。
-                    // 録音開始想定のフィードバック (= 全 LED 緑点灯、 控えめ
-                    // な輝度)。 実際の listen 起動は StartListening 経由で
-                    // 非同期処理。 タッチが取れたかどうかの体感を優先。
-                    SetAllRgbLeds(0, 32, 0);
+                    if (!IsLedIndicatorEnabled()) {
+                        app.Schedule([this]() { SetAllRgbLeds(0, 32, 0); });
+                    }
                     app.StartListening();
                 }
             }
@@ -3574,6 +3569,13 @@ private:
     bool rgb_ok_ = false;
     static constexpr uint8_t RGB_LED_COUNT = 12;  // StackChan base has 12 WS2812C
     static constexpr uint8_t RGB_DATA_PIN  = 13;  // PY32 expander pin (not ESP32 GPIO)
+    std::mutex led_state_mutex_;
+    LedIndicatorEngine led_indicator_;
+    uint8_t hw_rgb_buf_[kLedIndicatorBufBytes] = {0};
+    bool hw_rgb_valid_ = false;
+    esp_timer_handle_t led_anim_timer_ = nullptr;
+    std::atomic<bool> led_anim_tick_pending_{false};
+    std::atomic<bool> led_indicator_enabled_cached_{false};
 
     void InitializeIOExpander() {
         ESP_LOGI(TAG, "Init PY32 IO expander (I2C addr 0x%02X)", Py32IoExpander::DEFAULT_ADDR);
@@ -3678,8 +3680,45 @@ private:
             return;
         }
         rgb_ok_ = true;
-        ESP_LOGI(TAG, "RGB strip READY (%d WS2812C via PY32 pin %d, all cleared)",
-                 RGB_LED_COUNT, RGB_DATA_PIN);
+        {
+            Settings led_settings("led", false);
+            bool ind_en = led_settings.GetInt("ind_en", 0) != 0;
+            int32_t raw_mask = led_settings.GetInt("ind_mask", kLedIndicatorFullMask);
+            uint16_t ind_mask = static_cast<uint16_t>(raw_mask & kLedIndicatorFullMask);
+            if (ind_mask == 0) {
+                ind_mask = kLedIndicatorFullMask;
+            }
+            std::lock_guard<std::mutex> lock(led_state_mutex_);
+            led_indicator_.SetConfig(ind_en, ind_mask);
+            led_indicator_.ClearBase();
+            led_indicator_enabled_cached_.store(ind_en, std::memory_order_release);
+        }
+        std::memset(hw_rgb_buf_, 0, sizeof(hw_rgb_buf_));
+        hw_rgb_valid_ = true;
+
+        esp_timer_create_args_t anim_timer_args = {
+            .callback = [](void* arg) {
+                auto* self = static_cast<StackChanBoard*>(arg);
+                if (!self->led_anim_tick_pending_.exchange(true, std::memory_order_acq_rel)) {
+                    Application::GetInstance().Schedule([self]() {
+                        self->led_anim_tick_pending_.store(false, std::memory_order_release);
+                        self->FlushLedIndicator(false);
+                    });
+                }
+            },
+            .arg = this,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "led_anim",
+            .skip_unhandled_events = true,
+        };
+        if (esp_timer_create(&anim_timer_args, &led_anim_timer_) != ESP_OK) {
+            ESP_LOGW(TAG, "Failed to create led_anim timer; timed LED indicators will be unavailable");
+            led_anim_timer_ = nullptr;
+        }
+        ESP_LOGI(TAG, "RGB strip READY (%d WS2812C via PY32 pin %d, ind_en=%d, ind_mask=0x%03X)",
+                 RGB_LED_COUNT, RGB_DATA_PIN,
+                 led_indicator_enabled_cached_.load(std::memory_order_acquire) ? 1 : 0,
+                 static_cast<unsigned>(led_indicator_.GetConfig().status_mask));
     }
 
     // Helpers for the LED MCP tools below. Centralised so the parsing/
@@ -3698,32 +3737,92 @@ private:
         return true;
     }
 
-    // Pack one RGB888 sample into the {lo, hi} RGB565 pair the PY32
-    // expects in its LED RAM.
-    static void PackRgb565(uint8_t r, uint8_t g, uint8_t b, uint8_t out[2]) {
-        uint16_t v = (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
-        out[0] = (uint8_t)(v & 0xFF);
-        out[1] = (uint8_t)((v >> 8) & 0xFF);
+    static uint64_t LedNowMs() {
+        return static_cast<uint64_t>(esp_timer_get_time() / 1000ULL);
     }
 
-    // 全 RGB LED を同じ色にする helper。 self.led.set_all MCP tool と同じ I2C 経路
-    // (PY32 経由 WS2812)。 PollTouchpad のタッチフィードバック等、 MCP 以外の
-    // 経路から LED を駆動するときに使う。 PY32 init 失敗時 (rgb_ok_ == false)
-    // は no-op で安全に抜ける。
+    bool IsLedIndicatorEnabled() const {
+        return led_indicator_enabled_cached_.load(std::memory_order_acquire);
+    }
+
+    // Render LedIndicatorEngine and flush to PY32 over I2C.
+    // Must only be called on MainTask so PY32 RMW writes never race across tasks.
+    bool FlushLedIndicator(bool force = false) {
+        if (!rgb_ok_ || io_expander_ == nullptr) {
+            return false;
+        }
+        LedRenderResult rendered;
+        {
+            std::lock_guard<std::mutex> lock(led_state_mutex_);
+            rendered = led_indicator_.Render(LedNowMs());
+            if (led_anim_timer_ != nullptr) {
+                esp_timer_stop(led_anim_timer_);
+                if (rendered.needs_timer && rendered.next_delay_ms > 0) {
+                    esp_timer_start_once(
+                        led_anim_timer_,
+                        static_cast<uint64_t>(rendered.next_delay_ms) * 1000ULL);
+                }
+            }
+        }
+        if (!force && hw_rgb_valid_ &&
+            std::memcmp(hw_rgb_buf_, rendered.rgb565, sizeof(hw_rgb_buf_)) == 0) {
+            return true;
+        }
+        bool ok_w = io_expander_->SetLedData(rendered.rgb565, sizeof(rendered.rgb565));
+        bool ok_r = ok_w ? io_expander_->RefreshLeds() : false;
+        if (ok_w && ok_r) {
+            std::memcpy(hw_rgb_buf_, rendered.rgb565, sizeof(hw_rgb_buf_));
+            hw_rgb_valid_ = true;
+        } else {
+            hw_rgb_valid_ = false;
+        }
+        return ok_w && ok_r;
+    }
+
+    esp_err_t SetLedIndicatorConfig(bool enabled, uint16_t mask, bool* changed_out = nullptr) {
+        uint16_t sanitized = static_cast<uint16_t>(mask & kLedIndicatorFullMask);
+        if (sanitized == 0) {
+            sanitized = kLedIndicatorFullMask;
+        }
+        LedIndicatorConfig cur;
+        {
+            std::lock_guard<std::mutex> lock(led_state_mutex_);
+            cur = led_indicator_.GetConfig();
+        }
+        bool changed = (cur.enabled != enabled) || (cur.status_mask != sanitized);
+        if (changed_out != nullptr) {
+            *changed_out = changed;
+        }
+        if (changed) {
+            Settings led_settings("led", true);
+            esp_err_t err = led_settings.SetIntPairAndCommit(
+                "ind_en", enabled ? 1 : 0,
+                "ind_mask", static_cast<int32_t>(sanitized));
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "Failed to persist LED indicator config: %s",
+                         esp_err_to_name(err));
+                return err;
+            }
+            {
+                std::lock_guard<std::mutex> lock(led_state_mutex_);
+                led_indicator_.SetConfig(enabled, sanitized);
+                led_indicator_enabled_cached_.store(enabled, std::memory_order_release);
+            }
+            FlushLedIndicator(true);
+        }
+        return ESP_OK;
+    }
+
+    // Legacy helper for setting all 12 base LEDs from MainTask.
     void SetAllRgbLeds(uint8_t r, uint8_t g, uint8_t b) {
         if (!rgb_ok_ || io_expander_ == nullptr) {
             return;
         }
-        uint8_t buf[RGB_LED_COUNT * 2];
-        uint8_t pair[2];
-        PackRgb565(r, g, b, pair);
-        for (int i = 0; i < RGB_LED_COUNT; i++) {
-            buf[i * 2 + 0] = pair[0];
-            buf[i * 2 + 1] = pair[1];
+        {
+            std::lock_guard<std::mutex> lock(led_state_mutex_);
+            led_indicator_.SetBaseAll(r, g, b);
         }
-        if (io_expander_->SetLedData(buf, sizeof(buf))) {
-            io_expander_->RefreshLeds();
-        }
+        FlushLedIndicator(false);
     }
 
     void InitializeServo() {
@@ -6201,10 +6300,10 @@ private:
         cJSON_AddBoolToObject(root, "discovery_enabled", IsGatewayDiscoveryEnabled(url));
     }
 
-    void RegisterMcpTools() {
-        auto& mcp_server = McpServer::GetInstance();
-        ESP_LOGI(TAG, "Registering StackChan MCP tools...");
-
+    // Split MCP tool registration into non-inlined helpers so GCC does not
+    // accumulate all PropertyList/std::string temporaries into a single giant
+    // stack frame on the 8 KiB ESP-IDF main task stack.
+    __attribute__((noinline)) void RegisterCoreMcpTools(McpServer& mcp_server) {
         mcp_server.AddTool(
             "self.screen.set_off_timeout",
             "Set the StackChan idle screen-off timeout in seconds. The value "
@@ -6605,7 +6704,9 @@ private:
                          result.c_str());
                 return result;
             });
+    }
 
+    __attribute__((noinline)) void RegisterRobotAndTouchMcpTools(McpServer& mcp_server) {
         mcp_server.AddTool(
             "self.robot.set_servo_torque",
             "Enable or disable SCS0009 servo torque on the yaw / pitch axes "
@@ -7061,7 +7162,9 @@ private:
                 cJSON_AddNumberToObject(root, "last_event_age_ms", (double)age_ms);
                 return root;
             });
+    }
 
+    __attribute__((noinline)) void RegisterLedMcpTools(McpServer& mcp_server) {
         // ---- LED tools (12x WS2812C on the StackChan base) ----
         // The strip is driven by the PY32 IO expander on its pin 13, not by
         // an ESP32 GPIO. Updates are non-latching writes into the PY32 LED
@@ -7088,11 +7191,14 @@ private:
                 uint8_t r = ClampByte(properties["r"].value<int>());
                 uint8_t g = ClampByte(properties["g"].value<int>());
                 uint8_t b = ClampByte(properties["b"].value<int>());
-                bool ok_w = io_expander_->SetLedColor((uint8_t)index, r, g, b);
-                bool ok_r = ok_w ? io_expander_->RefreshLeds() : false;
-                cJSON_AddBoolToObject(root, "ok", ok_w && ok_r);
+                {
+                    std::lock_guard<std::mutex> lock(led_state_mutex_);
+                    led_indicator_.SetBaseLed(index, r, g, b);
+                }
+                bool ok = FlushLedIndicator(false);
+                cJSON_AddBoolToObject(root, "ok", ok);
                 cJSON_AddNumberToObject(root, "index", index);
-                ESP_LOGI(TAG, "set_led: index=%d rgb=(%u,%u,%u) ok=%d", index, r, g, b, ok_w && ok_r);
+                ESP_LOGI(TAG, "set_led: index=%d rgb=(%u,%u,%u) ok=%d", index, r, g, b, ok);
                 return root;
             });
 
@@ -7115,17 +7221,13 @@ private:
                 uint8_t r = ClampByte(properties["r"].value<int>());
                 uint8_t g = ClampByte(properties["g"].value<int>());
                 uint8_t b = ClampByte(properties["b"].value<int>());
-                uint8_t buf[RGB_LED_COUNT * 2];
-                uint8_t pair[2];
-                PackRgb565(r, g, b, pair);
-                for (int i = 0; i < RGB_LED_COUNT; i++) {
-                    buf[i * 2 + 0] = pair[0];
-                    buf[i * 2 + 1] = pair[1];
+                {
+                    std::lock_guard<std::mutex> lock(led_state_mutex_);
+                    led_indicator_.SetBaseAll(r, g, b);
                 }
-                bool ok_w = io_expander_->SetLedData(buf, sizeof(buf));
-                bool ok_r = ok_w ? io_expander_->RefreshLeds() : false;
-                cJSON_AddBoolToObject(root, "ok", ok_w && ok_r);
-                ESP_LOGI(TAG, "set_all_leds: rgb=(%u,%u,%u) ok=%d", r, g, b, ok_w && ok_r);
+                bool ok = FlushLedIndicator(false);
+                cJSON_AddBoolToObject(root, "ok", ok);
+                ESP_LOGI(TAG, "set_all_leds: rgb=(%u,%u,%u) ok=%d", r, g, b, ok);
                 return root;
             });
 
@@ -7160,15 +7262,7 @@ private:
                 int n = cJSON_GetArraySize(arr);
                 if (n > RGB_LED_COUNT) n = RGB_LED_COUNT;
 
-                // Validate every entry FIRST and pack into a local buffer.
-                // Only after the whole array is known good do we touch the
-                // PY32 — that way a malformed entry at i=5 cannot leave
-                // LEDs 0..4 mutated (atomic semantics, same as
-                // set_mouth_sequence). cJSON_IsNumber is required because
-                // valueint silently returns 0 for non-number nodes (string,
-                // null, bool), so without the guard a payload like
-                // [["255",0,0]] would write black and report ok=true.
-                uint8_t buf[RGB_LED_COUNT * 2];   // 24 bytes, fits the cap
+                uint8_t buf[RGB_LED_COUNT * 2];
                 bool parse_ok = true;
                 for (int i = 0; i < n; i++) {
                     cJSON* triple = cJSON_GetArrayItem(arr, i);
@@ -7183,22 +7277,22 @@ private:
                         parse_ok = false;
                         break;
                     }
-                    PackRgb565(ClampByte(jr->valueint),
-                               ClampByte(jg->valueint),
-                               ClampByte(jb->valueint),
-                               &buf[i * 2]);
+                    PackRgb565Rounded(ClampByte(jr->valueint),
+                                      ClampByte(jg->valueint),
+                                      ClampByte(jb->valueint),
+                                      &buf[i * 2]);
                 }
                 cJSON_Delete(arr);
 
-                // Single I2C burst for the validated prefix, then one latch.
-                // n=0 is treated as success (gateway schema enforces
-                // minItems=1, but a direct device caller could hit this).
-                bool ok_w = false, ok_r = false;
+                bool ok_flush = false;
                 if (parse_ok && n > 0) {
-                    ok_w = io_expander_->SetLedData(buf, (size_t)(n * 2));
-                    ok_r = ok_w ? io_expander_->RefreshLeds() : false;
+                    {
+                        std::lock_guard<std::mutex> lock(led_state_mutex_);
+                        led_indicator_.SetBaseManyRgb565(buf, static_cast<size_t>(n * 2));
+                    }
+                    ok_flush = FlushLedIndicator(false);
                 }
-                bool ok = parse_ok && (n == 0 || (ok_w && ok_r));
+                bool ok = parse_ok && (n == 0 || ok_flush);
                 cJSON_AddBoolToObject(root, "ok", ok);
                 cJSON_AddNumberToObject(root, "written", ok ? n : 0);
                 if (!parse_ok) {
@@ -7221,14 +7315,219 @@ private:
                     cJSON_AddStringToObject(root, "error", "RGB strip not available (PY32 init failed?)");
                     return root;
                 }
-                uint8_t buf[RGB_LED_COUNT * 2] = {0};
-                bool ok_w = io_expander_->SetLedData(buf, sizeof(buf));
-                bool ok_r = ok_w ? io_expander_->RefreshLeds() : false;
-                cJSON_AddBoolToObject(root, "ok", ok_w && ok_r);
-                ESP_LOGI(TAG, "clear_leds: ok=%d", ok_w && ok_r);
+                {
+                    std::lock_guard<std::mutex> lock(led_state_mutex_);
+                    led_indicator_.ClearBase();
+                }
+                bool ok = FlushLedIndicator(false);
+                cJSON_AddBoolToObject(root, "ok", ok);
+                ESP_LOGI(TAG, "clear_leds: ok=%d", ok);
                 return root;
             });
 
+        mcp_server.AddTool(
+            "self.led.pulse",
+            "Briefly pulse the StackChan base RGB LEDs (or dedicated status zone "
+            "when indicator mode is enabled) to (r, g, b) for duration_ms "
+            "(100..3000) and then automatically restore.",
+            PropertyList({
+                Property("r", kPropertyTypeInteger, 0, 255),
+                Property("g", kPropertyTypeInteger, 0, 255),
+                Property("b", kPropertyTypeInteger, 0, 255),
+                Property("duration_ms", kPropertyTypeInteger, 400, 100, 3000),
+            }),
+            [this](const PropertyList& properties) -> ReturnValue {
+                cJSON* root = cJSON_CreateObject();
+                cJSON_AddBoolToObject(root, "available", rgb_ok_);
+                if (!rgb_ok_) {
+                    cJSON_AddStringToObject(root, "error", "RGB strip not available (PY32 init failed?)");
+                    return root;
+                }
+                if (led_anim_timer_ == nullptr) {
+                    cJSON_AddBoolToObject(root, "ok", false);
+                    cJSON_AddStringToObject(root, "error", "LED timer not initialized");
+                    return root;
+                }
+                uint8_t r = ClampByte(properties["r"].value<int>());
+                uint8_t g = ClampByte(properties["g"].value<int>());
+                uint8_t b = ClampByte(properties["b"].value<int>());
+                int duration_ms = properties["duration_ms"].value<int>();
+                if (duration_ms < 100) duration_ms = 100;
+                if (duration_ms > 3000) duration_ms = 3000;
+
+                bool accepted = false;
+                {
+                    std::lock_guard<std::mutex> lock(led_state_mutex_);
+                    accepted = led_indicator_.StartLegacyPulse(
+                        r, g, b, static_cast<uint32_t>(duration_ms), LedNowMs());
+                }
+                bool ok = accepted ? FlushLedIndicator(false) : true;
+                cJSON_AddBoolToObject(root, "ok", ok);
+                cJSON_AddBoolToObject(root, "accepted", accepted);
+                cJSON_AddNumberToObject(root, "duration_ms", duration_ms);
+                ESP_LOGI(TAG, "pulse_leds: rgb=(%u,%u,%u) duration_ms=%d accepted=%d ok=%d",
+                         r, g, b, duration_ms, accepted, ok);
+                return root;
+            });
+    }
+
+    // Separate non-inlined registration helper for indicator config & overlay
+    // tools so their PropertyList temporaries do not bloat RegisterLedMcpTools's
+    // stack frame on the 8 KiB ESP-IDF main task stack.
+    __attribute__((noinline)) void RegisterLedIndicatorMcpTools(McpServer& mcp_server) {
+        {
+            PropertyList props;
+            mcp_server.AddTool(
+                "self.led.get_indicator_config",
+                "Read the NVS-backed dedicated status LED indicator configuration "
+                "(enabled flag and 12-bit LED bitmask 1..4095).",
+                props,
+                [this](const PropertyList&) -> ReturnValue {
+                    cJSON* root = cJSON_CreateObject();
+                    cJSON_AddBoolToObject(root, "available", rgb_ok_);
+                    LedIndicatorConfig cfg;
+                    {
+                        std::lock_guard<std::mutex> lock(led_state_mutex_);
+                        cfg = led_indicator_.GetConfig();
+                    }
+                    cJSON_AddBoolToObject(root, "enabled", cfg.enabled);
+                    cJSON_AddNumberToObject(root, "mask", cfg.status_mask);
+                    return root;
+                });
+        }
+
+        {
+            PropertyList props;
+            props.AddProperty(Property("enabled", kPropertyTypeBoolean));
+            props.AddProperty(Property("mask", kPropertyTypeInteger,
+                                       static_cast<int>(kLedIndicatorFullMask),
+                                       1, static_cast<int>(kLedIndicatorFullMask)));
+            mcp_server.AddTool(
+                "self.led.set_indicator_config",
+                "Enable or disable dedicated status LED indicator mode and set "
+                "the 12-bit LED mask (1..4095) reserved for status display. "
+                "Persists in NVS and takes effect immediately.",
+                props,
+                [this](const PropertyList& properties) -> ReturnValue {
+                    cJSON* root = cJSON_CreateObject();
+                    cJSON_AddBoolToObject(root, "available", rgb_ok_);
+                    bool enabled = properties["enabled"].value<bool>();
+                    uint16_t mask = 0;
+                    if (properties["mask"].was_provided()) {
+                        mask = static_cast<uint16_t>(properties["mask"].value<int>());
+                    } else {
+                        std::lock_guard<std::mutex> lock(led_state_mutex_);
+                        mask = led_indicator_.GetConfig().status_mask;
+                    }
+                    bool changed = false;
+                    esp_err_t err = SetLedIndicatorConfig(enabled, mask, &changed);
+                    if (err != ESP_OK) {
+                        cJSON_AddBoolToObject(root, "ok", false);
+                        cJSON_AddStringToObject(root, "error", esp_err_to_name(err));
+                        return root;
+                    }
+                    LedIndicatorConfig cfg;
+                    {
+                        std::lock_guard<std::mutex> lock(led_state_mutex_);
+                        cfg = led_indicator_.GetConfig();
+                    }
+                    cJSON_AddBoolToObject(root, "ok", true);
+                    cJSON_AddBoolToObject(root, "enabled", cfg.enabled);
+                    cJSON_AddNumberToObject(root, "mask", cfg.status_mask);
+                    cJSON_AddBoolToObject(root, "changed", changed);
+                    cJSON_AddStringToObject(root, "persistence", "nvs");
+                    return root;
+                });
+        }
+
+        {
+            PropertyList props;
+            props.AddProperty(Property("pattern", kPropertyTypeString));
+            props.AddProperty(Property("r", kPropertyTypeInteger, 0, 0, 255));
+            props.AddProperty(Property("g", kPropertyTypeInteger, 0, 0, 255));
+            props.AddProperty(Property("b", kPropertyTypeInteger, 0, 0, 255));
+            props.AddProperty(Property("next_r", kPropertyTypeInteger, 0, 0, 255));
+            props.AddProperty(Property("next_g", kPropertyTypeInteger, 0, 0, 255));
+            props.AddProperty(Property("next_b", kPropertyTypeInteger, 0, 0, 255));
+            props.AddProperty(Property("blink_count", kPropertyTypeInteger, 2,
+                                       kLedIndicatorMinBlinkCount, kLedIndicatorMaxBlinkCount));
+            props.AddProperty(Property("blink_on_ms", kPropertyTypeInteger, 80,
+                                       kLedIndicatorMinBlinkMs, kLedIndicatorMaxBlinkMs));
+            props.AddProperty(Property("blink_off_ms", kPropertyTypeInteger, 80,
+                                       kLedIndicatorMinBlinkMs, kLedIndicatorMaxBlinkMs));
+            props.AddProperty(Property("breathe_period_ms", kPropertyTypeInteger, 1600,
+                                       kLedIndicatorMinBreathePeriodMs, kLedIndicatorMaxBreathePeriodMs));
+            props.AddProperty(Property("ttl_ms", kPropertyTypeInteger,
+                                       static_cast<int>(kLedIndicatorDefaultTtlMs),
+                                       static_cast<int>(kLedIndicatorMinTtlMs),
+                                       static_cast<int>(kLedIndicatorMaxTtlMs)));
+            props.AddProperty(Property("mask", kPropertyTypeInteger, 0, 0,
+                                       static_cast<int>(kLedIndicatorFullMask)));
+            props.AddProperty(Property("auto_clear_on_speaking", kPropertyTypeBoolean, true));
+            props.AddProperty(Property("auto_clear_on_listening", kPropertyTypeBoolean, true));
+            props.AddProperty(Property("auto_clear_on_vad_abort", kPropertyTypeBoolean, false));
+            mcp_server.AddTool(
+                "self.led.set_indicator",
+                "Set a non-destructive status LED overlay pattern ('off', 'solid', "
+                "'blink', 'breathe', or 'blink_then_breathe') rendered locally on "
+                "the device without overwriting the base LED buffer.",
+                props,
+                [this](const PropertyList& properties) -> ReturnValue {
+                    cJSON* root = cJSON_CreateObject();
+                    cJSON_AddBoolToObject(root, "available", rgb_ok_);
+                    if (!rgb_ok_) {
+                        cJSON_AddBoolToObject(root, "ok", false);
+                        cJSON_AddStringToObject(root, "error", "RGB strip not available");
+                        return root;
+                    }
+                    std::string raw_pattern = properties["pattern"].value<std::string>();
+                    IndicatorPattern pattern = IndicatorPattern::kOff;
+                    if (!ParseIndicatorPattern(raw_pattern, &pattern)) {
+                        cJSON_AddBoolToObject(root, "ok", false);
+                        cJSON_AddStringToObject(
+                            root, "error",
+                            "pattern must be 'off', 'solid', 'blink', 'breathe', or 'blink_then_breathe'");
+                        return root;
+                    }
+                    if (pattern != IndicatorPattern::kOff && led_anim_timer_ == nullptr) {
+                        cJSON_AddBoolToObject(root, "ok", false);
+                        cJSON_AddStringToObject(root, "error", "LED timer not initialized");
+                        return root;
+                    }
+                    IndicatorOverlaySpec spec;
+                    spec.pattern = pattern;
+                    spec.r = ClampByte(properties["r"].value<int>());
+                    spec.g = ClampByte(properties["g"].value<int>());
+                    spec.b = ClampByte(properties["b"].value<int>());
+                    spec.next_r = ClampByte(properties["next_r"].value<int>());
+                    spec.next_g = ClampByte(properties["next_g"].value<int>());
+                    spec.next_b = ClampByte(properties["next_b"].value<int>());
+                    spec.blink_count = static_cast<uint8_t>(properties["blink_count"].value<int>());
+                    spec.blink_on_ms = static_cast<uint16_t>(properties["blink_on_ms"].value<int>());
+                    spec.blink_off_ms = static_cast<uint16_t>(properties["blink_off_ms"].value<int>());
+                    spec.breathe_period_ms = static_cast<uint16_t>(
+                        properties["breathe_period_ms"].value<int>());
+                    spec.ttl_ms = static_cast<uint32_t>(properties["ttl_ms"].value<int>());
+                    spec.mask = static_cast<uint16_t>(properties["mask"].value<int>());
+                    spec.auto_clear_on_speaking = properties["auto_clear_on_speaking"].value<bool>();
+                    spec.auto_clear_on_listening = properties["auto_clear_on_listening"].value<bool>();
+                    spec.auto_clear_on_vad_abort = properties["auto_clear_on_vad_abort"].value<bool>();
+
+                    bool accepted = false;
+                    {
+                        std::lock_guard<std::mutex> lock(led_state_mutex_);
+                        accepted = led_indicator_.SetOverlay(spec, LedNowMs());
+                    }
+                    bool ok = accepted ? FlushLedIndicator(false) : true;
+                    cJSON_AddBoolToObject(root, "ok", ok);
+                    cJSON_AddBoolToObject(root, "accepted", accepted);
+                    cJSON_AddStringToObject(root, "pattern", IndicatorPatternToString(pattern));
+                    return root;
+                });
+        }
+    }
+
+    __attribute__((noinline)) void RegisterI2cMcpTools(McpServer& mcp_server) {
         // ---- Generic I2C bus tools (Grove Port A) ----
         // Expose the external Port A I2C bus to the MCP client so that
         // attached M5Stack Unit modules (ENV III, ToF, gas sensor, PaHub,
@@ -7461,7 +7760,9 @@ private:
                          addr, (int)write_buf.size(), n, err == ESP_OK);
                 return root;
             });
+    }
 
+    __attribute__((noinline)) void RegisterPeripheralMcpTools(McpServer& mcp_server) {
         // ---- Generic Port B WS2812 strip tools ----
         // Expose the CoreS3 Port B digital output (GPIO 9) as a generic
         // WS2812-compatible strip driver. This is independent from self.led.*,
@@ -8142,7 +8443,17 @@ private:
                                       IsChargeProtectionEffective());
                 return root;
             });
+    }
 
+    void RegisterMcpTools() {
+        auto& mcp_server = McpServer::GetInstance();
+        ESP_LOGI(TAG, "Registering StackChan MCP tools...");
+        RegisterCoreMcpTools(mcp_server);
+        RegisterRobotAndTouchMcpTools(mcp_server);
+        RegisterLedMcpTools(mcp_server);
+        RegisterLedIndicatorMcpTools(mcp_server);
+        RegisterI2cMcpTools(mcp_server);
+        RegisterPeripheralMcpTools(mcp_server);
         ESP_LOGI(TAG, "StackChan MCP tools registered");
     }
 
@@ -8238,6 +8549,31 @@ public:
 
     virtual void OnTtsStop() override {
         StopTtsLipSync();
+        {
+            std::lock_guard<std::mutex> lock(led_state_mutex_);
+            led_indicator_.SetLocalSpeaking(false);
+        }
+        FlushLedIndicator(false);
+    }
+
+    virtual void OnDeviceStateChanged(DeviceState old_state, DeviceState new_state) override {
+        (void)old_state;
+        bool speaking = (new_state == kDeviceStateSpeaking);
+        bool listening = (new_state == kDeviceStateListening);
+        {
+            std::lock_guard<std::mutex> lock(led_state_mutex_);
+            led_indicator_.SetLocalSpeaking(speaking);
+            led_indicator_.SetLocalListening(listening);
+        }
+        FlushLedIndicator(false);
+    }
+
+    virtual void OnVadGateStateChanged(bool capturing, bool aborted) override {
+        {
+            std::lock_guard<std::mutex> lock(led_state_mutex_);
+            led_indicator_.SetLocalVadSensing(capturing, aborted);
+        }
+        FlushLedIndicator(false);
     }
 
     // Phase 4.5 avatar (saiverse-stackchan-addon): handle the gateway's

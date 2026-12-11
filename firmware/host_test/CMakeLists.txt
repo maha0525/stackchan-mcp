@@ -90,9 +90,24 @@ target_link_libraries(vad_gate_test
     PRIVATE GTest::gtest_main
 )
 
+add_executable(led_indicator_test
+    test_led_indicator.cc
+    ../main/led/led_indicator.cc
+)
+
+target_include_directories(led_indicator_test
+    PRIVATE
+        ../main/led
+)
+
+target_link_libraries(led_indicator_test
+    PRIVATE GTest::gtest_main
+)
+
 include(GoogleTest)
 gtest_discover_tests(mdns_candidate_extract_test)
 gtest_discover_tests(listening_profile_test)
 gtest_discover_tests(touch_gesture_test)
 gtest_discover_tests(power_save_gate_test)
 gtest_discover_tests(vad_gate_test)
+gtest_discover_tests(led_indicator_test)

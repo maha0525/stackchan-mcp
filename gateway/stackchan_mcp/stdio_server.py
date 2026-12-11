@@ -1224,6 +1224,22 @@ async def _dispatch_mcp_tool(
             "self.led.clear",
             {},
         ),
+        "pulse_leds": (
+            "self.led.pulse",
+            {k: v for k, v in arguments.items() if v is not None},
+        ),
+        "get_led_indicator_config": (
+            "self.led.get_indicator_config",
+            {},
+        ),
+        "set_led_indicator_config": (
+            "self.led.set_indicator_config",
+            {k: v for k, v in arguments.items() if v is not None},
+        ),
+        "set_led_indicator": (
+            "self.led.set_indicator",
+            {k: v for k, v in arguments.items() if v is not None},
+        ),
         "port_b_ws2812_init": (
             "self.port_b.ws2812.init",
             arguments,
@@ -2407,6 +2423,97 @@ def create_server(notify_config: NotifyConfig | None = None) -> StackChanServer:
                 name="clear_leds",
                 description="Turn off all 12 RGB LEDs on the StackChan base.",
                 inputSchema={"type": "object", "properties": {}},
+            ),
+            Tool(
+                name="pulse_leds",
+                description=(
+                    "Temporarily pulse the StackChan base RGB LEDs (or dedicated "
+                    "status zone when indicator mode is enabled) to a color for "
+                    "duration_ms (100..3000 ms, default 400) and then restore "
+                    "automatically on the device."
+                ),
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "r": {"type": "integer", "description": "Red 0..255", "minimum": 0, "maximum": 255},
+                        "g": {"type": "integer", "description": "Green 0..255", "minimum": 0, "maximum": 255},
+                        "b": {"type": "integer", "description": "Blue 0..255", "minimum": 0, "maximum": 255},
+                        "duration_ms": {
+                            "type": "integer",
+                            "description": "Pulse duration in milliseconds (100..3000, default 400).",
+                            "minimum": 100,
+                            "maximum": 3000,
+                            "default": 400,
+                        },
+                    },
+                    "required": ["r", "g", "b"],
+                },
+            ),
+            Tool(
+                name="get_led_indicator_config",
+                description=(
+                    "Read the NVS-backed dedicated status LED indicator "
+                    "configuration (enabled flag and 12-bit LED mask 1..4095)."
+                ),
+                inputSchema={"type": "object", "properties": {}},
+            ),
+            Tool(
+                name="set_led_indicator_config",
+                description=(
+                    "Enable or disable dedicated status LED indicator mode and "
+                    "configure the 12-bit LED bitmask (1..4095) reserved for "
+                    "status notifications. Persists in NVS and applies immediately."
+                ),
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "enabled": {
+                            "type": "boolean",
+                            "description": "True to enable dedicated status LED zone, false for legacy 12-LED mode.",
+                        },
+                        "mask": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 4095,
+                            "description": "Optional 12-bit bitmask of LEDs (bit i = LED index i) reserved for status display.",
+                        },
+                    },
+                    "required": ["enabled"],
+                },
+            ),
+            Tool(
+                name="set_led_indicator",
+                description=(
+                    "Set a non-destructive status LED overlay pattern rendered "
+                    "locally on the device ('off', 'solid', 'blink', 'breathe', "
+                    "or 'blink_then_breathe') without overwriting the base LED buffer."
+                ),
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "pattern": {
+                            "type": "string",
+                            "enum": ["off", "solid", "blink", "breathe", "blink_then_breathe"],
+                            "description": "Overlay animation pattern.",
+                        },
+                        "r": {"type": "integer", "minimum": 0, "maximum": 255, "description": "Primary Red 0..255"},
+                        "g": {"type": "integer", "minimum": 0, "maximum": 255, "description": "Primary Green 0..255"},
+                        "b": {"type": "integer", "minimum": 0, "maximum": 255, "description": "Primary Blue 0..255"},
+                        "next_r": {"type": "integer", "minimum": 0, "maximum": 255, "description": "Secondary Red 0..255 for blink_then_breathe"},
+                        "next_g": {"type": "integer", "minimum": 0, "maximum": 255, "description": "Secondary Green 0..255 for blink_then_breathe"},
+                        "next_b": {"type": "integer", "minimum": 0, "maximum": 255, "description": "Secondary Blue 0..255 for blink_then_breathe"},
+                        "blink_count": {"type": "integer", "minimum": 1, "maximum": 10, "description": "Blink count (default 2)."},
+                        "blink_on_ms": {"type": "integer", "minimum": 40, "maximum": 1000, "description": "Blink ON duration in ms (default 80)."},
+                        "blink_off_ms": {"type": "integer", "minimum": 40, "maximum": 1000, "description": "Blink OFF duration in ms (default 80)."},
+                        "breathe_period_ms": {"type": "integer", "minimum": 400, "maximum": 5000, "description": "Breathing cycle period in ms (default 1600)."},
+                        "ttl_ms": {"type": "integer", "minimum": 100, "maximum": 120000, "description": "Safety auto-expire timeout in ms (default 60000)."},
+                        "mask": {"type": "integer", "minimum": 0, "maximum": 4095, "description": "Optional 12-bit override mask (0 = use configured status mask)."},
+                        "auto_clear_on_speaking": {"type": "boolean", "description": "Auto-clear overlay when TTS speaking begins (default true)."},
+                        "auto_clear_on_listening": {"type": "boolean", "description": "Auto-clear overlay when manual listening begins (default true)."},
+                        "auto_clear_on_vad_abort": {"type": "boolean", "description": "Require active VAD capture to accept and auto-clear on VAD abort (default false)."},
+                    },
+                    "required": ["pattern"],
+                },
             ),
             Tool(
                 name="port_b_ws2812_init",
