@@ -1,0 +1,252 @@
+name: Gateway GitHub Release
+
+# Fork-friendly release pipeline that builds the exact same Linux (sdist +
+# py3-none-any wheel) and Windows (win_amd64 wheel with bundled vcpkg opus.dll)
+# distributions as publish.yml, and attaches them to a GitHub Release instead
+# of uploading to PyPI.
+#
+# Triggers:
+# - push:   tag `gateway-v*` (e.g. `gateway-v0.20.0.post1`) -> build + GitHub Release
+# - manual: workflow_dispatch -> build-only smoke test (no publish)
+on:
+  push:
+    tags:
+      - "gateway-v*"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build, lint, and test
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify tag commit is on origin/main
+        if: github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::Tag commit $GITHUB_SHA is not an ancestor of origin/main."
+            exit 1
+          fi
+          echo "Tag commit verified to be on origin/main."
+
+      - name: Install libopus
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libopus0 libopus-dev
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v8.1.0
+        with:
+          enable-cache: true
+
+      - name: Verify tag matches gateway/pyproject.toml version (PEP 440)
+        if: github.event_name == 'push'
+        working-directory: gateway
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != refs/tags/gateway-v* ]]; then
+            echo "::error::Gateway GitHub release tags must start with 'gateway-v' (got: $GITHUB_REF)"
+            exit 1
+          fi
+          TAG_VERSION="${GITHUB_REF#refs/tags/gateway-v}"
+          PYPROJECT_VERSION=$(python3 -c "import tomllib; print(tomllib.loads(open('pyproject.toml','rb').read().decode())['project']['version'])")
+          python3 -m pip install --quiet --user "packaging>=24"
+          NORMALIZED_TAG=$(python3 -c "from packaging.version import Version; print(Version('$TAG_VERSION'))")
+          NORMALIZED_PROJECT=$(python3 -c "from packaging.version import Version; print(Version('$PYPROJECT_VERSION'))")
+          echo "Tag (raw -> normalized):       $TAG_VERSION -> $NORMALIZED_TAG"
+          echo "Pyproject (raw -> normalized): $PYPROJECT_VERSION -> $NORMALIZED_PROJECT"
+          if [ "$NORMALIZED_TAG" != "$NORMALIZED_PROJECT" ]; then
+            echo "::error::Tag $TAG_VERSION does not match gateway/pyproject.toml version $PYPROJECT_VERSION"
+            exit 1
+          fi
+
+      - name: Verify gateway/uv.lock is in sync with gateway/pyproject.toml
+        working-directory: gateway
+        run: uv lock --check
+
+      - name: Verify CHANGELOG.md has dated section for this tag
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/gateway-v')
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#gateway-v}"
+          VERSION_ESC=$(printf '%s' "$VERSION" | sed -E 's/\./\\./g')
+          COUNT=$(grep -cE "^## \[${VERSION_ESC}\] - [0-9]{4}-[0-9]{2}-[0-9]{2}\$" CHANGELOG.md || true)
+          if [ "$COUNT" -ne 1 ]; then
+            echo "::error::Expected exactly 1 dated CHANGELOG.md section '## [${VERSION}] - YYYY-MM-DD' (found ${COUNT})"
+            exit 1
+          fi
+          echo "CHANGELOG entry for ${VERSION} verified."
+
+      - name: Install gateway dependencies (with TTS extras)
+        working-directory: gateway
+        run: uv sync --frozen --extra tts
+
+      - name: Run ruff
+        working-directory: gateway
+        run: uv run ruff check .
+
+      - name: Run pytest
+        working-directory: gateway
+        run: uv run pytest
+
+      - name: Build distributions (sdist + py3-none-any wheel)
+        working-directory: gateway
+        run: uv build
+
+      - name: List built artifacts
+        working-directory: gateway
+        run: ls -la dist/
+
+      - name: Upload distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: gateway-gh-distributions-linux
+          path: gateway/dist/
+          retention-days: 7
+
+  build-windows-wheel:
+    name: Build win_amd64 wheel
+    needs: build
+    runs-on: windows-latest
+
+    permissions:
+      contents: read
+
+    env:
+      VCPKG_PIN: "2026.04.27"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Bootstrap vcpkg (pinned)
+        shell: pwsh
+        run: |
+          if (Test-Path "$env:RUNNER_TEMP\vcpkg") {
+            Remove-Item -Recurse -Force "$env:RUNNER_TEMP\vcpkg"
+          }
+          git clone --depth 1 --branch "$env:VCPKG_PIN" https://github.com/microsoft/vcpkg.git "$env:RUNNER_TEMP\vcpkg"
+          & "$env:RUNNER_TEMP\vcpkg\bootstrap-vcpkg.bat" -disableMetrics
+
+      - name: Install libopus via vcpkg
+        shell: pwsh
+        run: |
+          & "$env:RUNNER_TEMP\vcpkg\vcpkg.exe" install opus:x64-windows
+          $dll = "$env:RUNNER_TEMP\vcpkg\installed\x64-windows\bin\opus.dll"
+          if (-not (Test-Path $dll)) {
+            Write-Error "Expected $dll after vcpkg install, but it is missing."
+            exit 1
+          }
+          $dest_dir = "$env:GITHUB_WORKSPACE\gateway\stackchan_mcp\_libs"
+          New-Item -ItemType Directory -Force -Path $dest_dir | Out-Null
+          Copy-Item -Force $dll "$dest_dir\opus.dll"
+          $hash = (Get-FileHash "$dest_dir\opus.dll" -Algorithm SHA256).Hash.ToLower()
+          Write-Output "opus.dll SHA256: $hash"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v8.1.0
+        with:
+          enable-cache: true
+
+      - name: Install gateway dependencies (with tts extra)
+        working-directory: gateway
+        run: uv sync --frozen --extra tts
+
+      - name: Smoke test bundled opus loader
+        working-directory: gateway
+        shell: pwsh
+        run: |
+          uv run python -c "import stackchan_mcp, pathlib; p = pathlib.Path(stackchan_mcp.__file__).parent / '_libs' / 'opus.dll'; assert p.is_file(), f'missing {p}'; print(f'opus.dll size: {p.stat().st_size}')"
+          uv run python -c "import stackchan_mcp; import opuslib; enc = opuslib.Encoder(48000, 1, opuslib.APPLICATION_VOIP); _ = enc.encode(b'\x00' * 960 * 2, 960); print('opus encode round-trip: OK')"
+
+      - name: Build wheel (win_amd64)
+        working-directory: gateway
+        shell: pwsh
+        run: |
+          uv build --wheel
+          uv pip install wheel
+          $wheels = Get-ChildItem dist\*-py3-none-any.whl
+          if ($wheels.Count -ne 1) {
+            Write-Error "Expected exactly one py3-none-any wheel, found $($wheels.Count)"
+            exit 1
+          }
+          uv run python -m wheel tags --platform-tag win_amd64 --remove $wheels[0].FullName
+          $built = Get-ChildItem dist\*-win_amd64.whl
+          if ($built.Count -ne 1) {
+            Write-Error "Expected exactly one win_amd64 wheel, found $($built.Count)"
+            exit 1
+          }
+          Get-ChildItem dist\
+
+      - name: Upload Windows wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: gateway-gh-distributions-windows
+          path: gateway/dist/*-win_amd64.whl
+          retention-days: 7
+
+  release:
+    name: Publish GitHub Release
+    needs: [build, build-windows-wheel]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/gateway-v')
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download Linux distributions (sdist + py3-none-any wheel)
+        uses: actions/download-artifact@v4
+        with:
+          name: gateway-gh-distributions-linux
+          path: dist/
+
+      - name: Download Windows wheel (win_amd64)
+        uses: actions/download-artifact@v4
+        with:
+          name: gateway-gh-distributions-windows
+          path: dist/
+
+      - name: List release assets
+        run: ls -la dist/
+
+      - name: Compute PEP 440 version
+        id: ver
+        run: echo "pep440=${GITHUB_REF_NAME#gateway-v}" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          tag_name: ${{ github.ref_name }}
+          files: |
+            dist/*.whl
+            dist/*.tar.gz
+          body: |
+            Pre-built Python gateway distributions (`win_amd64` wheel with bundled `opus.dll`, plus `py3-none-any` wheel and sdist) for `stackchan-mcp`.
+
+            ### Run with `uvx`
+
+            ```bash
+            uvx --find-links https://github.com/${{ github.repository }}/releases/expanded_assets/${{ github.ref_name }} --from "stackchan-mcp[tts]==${{ steps.ver.outputs.pep440 }}" stackchan-mcp
+            ```
