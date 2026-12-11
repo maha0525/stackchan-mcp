@@ -30,24 +30,12 @@ documented-only.
 
 ## [Unreleased]
 
-### Firmware
+### Tools
 
-- Add NVS-backed 3-way idle wake mode (`wakenet` default / `vad_gate` / `off`)
-  controlled via MCP tools `self.audio.get_wake_mode` and
-  `self.audio.set_wake_mode`, along with runtime-configurable NVS-persisted
-  `silence_timeout_ms` (300..3000 ms, default 900 ms) and `max_capture_ms`
-  (5000..60000 ms, default 15000 ms). In `vad_gate` mode the device stays idle
-  with zero Opus encoding and zero Wi-Fi transmission during silence, then
-  streams local AFE VAD-gated speech with 1080 ms pre-roll using
-  `{"type":"listen","state":"start","mode":"vad_gate"}` / `stop` / `abort`
-  and non-blocking post-TTS echo guard.
-- Bundle `vadnet1_medium` and `nsnet2` into `srmodels.bin` for ESP32-S3 builds
-  so AFE VAD and noise suppression run in `vad_gate` mode.
-- Add non-destructive `self.led.pulse(r, g, b, duration_ms=400)` and
-  dedicated status LED indicator engine (`self.led.get_indicator_config`,
-  `self.led.set_indicator_config`, `self.led.set_indicator`) with NVS-backed
-  12-bit LED zone masking, local state bindings (VAD sensing / listening /
-  speaking), and on-device blink / breathe animations on `MainTask`.
+- `firmware/scripts/Image_Converter`: Pillow 11.3.0 -> 13.0.0 (security
+  advisories). The converter already uses `Image.Resampling.LANCZOS`.
+
+## [0.20.0.post1] - 2026-12-12
 
 ### Gateway
 
@@ -79,10 +67,26 @@ documented-only.
   `E9`, `F`) in `gateway/pyproject.toml`, so bumping `ruff` to 0.17 does
   not expand CI lint to its new rule groups.
 
-### Tools
+## [firmware-v1.18.0-saiverse.1] - 2026-12-12
 
-- `firmware/scripts/Image_Converter`: Pillow 11.3.0 -> 13.0.0 (security
-  advisories). The converter already uses `Image.Resampling.LANCZOS`.
+### Firmware
+
+- Add NVS-backed 3-way idle wake mode (`wakenet` default / `vad_gate` / `off`)
+  controlled via MCP tools `self.audio.get_wake_mode` and
+  `self.audio.set_wake_mode`, along with runtime-configurable NVS-persisted
+  `silence_timeout_ms` (300..3000 ms, default 900 ms) and `max_capture_ms`
+  (5000..60000 ms, default 15000 ms). In `vad_gate` mode the device stays idle
+  with zero Opus encoding and zero Wi-Fi transmission during silence, then
+  streams local AFE VAD-gated speech with 1080 ms pre-roll using
+  `{"type":"listen","state":"start","mode":"vad_gate"}` / `stop` / `abort`
+  and non-blocking post-TTS echo guard.
+- Bundle `vadnet1_medium` and `nsnet2` into `srmodels.bin` for ESP32-S3 builds
+  so AFE VAD and noise suppression run in `vad_gate` mode.
+- Add non-destructive `self.led.pulse(r, g, b, duration_ms=400)` and
+  dedicated status LED indicator engine (`self.led.get_indicator_config`,
+  `self.led.set_indicator_config`, `self.led.set_indicator`) with NVS-backed
+  12-bit LED zone masking, local state bindings (VAD sensing / listening /
+  speaking), and on-device blink / breathe animations on `MainTask`.
 
 ## [0.20.0] - 2026-10-23
 
@@ -2129,7 +2133,9 @@ uv tool install stackchan-mcp
   alias, so the previous floating pin no longer resolved. ([#47])
 
 
-[Unreleased]: https://github.com/kisaragi-mochi/stackchan-mcp/compare/v0.20.0...HEAD
+[Unreleased]: https://github.com/maha0525/stackchan-mcp/compare/gateway-v0.20.0.post1...HEAD
+[0.20.0.post1]: https://github.com/maha0525/stackchan-mcp/compare/v0.20.0...gateway-v0.20.0.post1
+[firmware-v1.18.0-saiverse.1]: https://github.com/maha0525/stackchan-mcp/compare/firmware-v1.18.0...firmware-v1.18.0-saiverse.1
 [0.20.0]: https://github.com/kisaragi-mochi/stackchan-mcp/compare/v0.19.0...v0.20.0
 [firmware-v1.18.0]: https://github.com/kisaragi-mochi/stackchan-mcp/compare/firmware-v1.17.0...firmware-v1.18.0
 [0.19.0]: https://github.com/kisaragi-mochi/stackchan-mcp/compare/v0.18.0...v0.19.0
