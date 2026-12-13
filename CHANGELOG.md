@@ -30,6 +30,13 @@ documented-only.
 
 ## [Unreleased]
 
+### Gateway
+
+- Fix streamed audio (`POST /pcm`) being sent slower than real time. Each
+  60 ms frame went out about 1 ms late and the delay was never made up, so
+  unsent audio piled up the longer a stream ran. Pauses in the incoming
+  audio still do not cause a burst of frames afterwards.
+
 ### Tools
 
 - `firmware/scripts/Image_Converter`: Pillow 11.3.0 -> 13.0.0 (security

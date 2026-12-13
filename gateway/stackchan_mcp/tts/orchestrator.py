@@ -829,19 +829,24 @@ async def send_pcm_stream(
             push_error = exc
             return False
         sent += 1
-        # Advance the schedule from whichever is later: the previous
-        # target (when we kept up — preserves the underlying 20 ms
-        # cadence and absorbs sub-frame jitter), or the actual current
-        # time (when the upstream producer paused — re-anchors pacing
-        # so the next yielded chunk does not burst frames back-to-back
-        # to "catch up" the stale schedule). Without this re-anchor a
-        # producer pause longer than ``frame_period_s`` lets multiple
-        # post-pause frames fire in one event-loop turn, exceeding the
-        # firmware's ~40-packet decode queue and silently dropping
-        # audio. The streaming use cases this helper is designed for
-        # (HTTP chunked uploads, real-time TTS synthesis jitter)
-        # routinely produce such pauses.
-        next_send_time = max(next_send_time, loop.time()) + frame_period_s
+        # Advance the schedule by one frame, measured from the previous
+        # target rather than from the actual send time. Every sleep
+        # wakes up slightly late (~1 ms); re-reading the clock on each
+        # frame would add that lateness to every interval, so the device
+        # would be fed slower than real time and unsent audio would pile
+        # up for as long as the stream runs. Being late by up to
+        # one frame is therefore made up on the next frame.
+        #
+        # Being late by more than one frame means the upstream producer
+        # paused (HTTP chunked uploads and real-time TTS synthesis
+        # routinely do). Re-anchor to the current time in that case:
+        # catching up would fire the post-pause frames back-to-back,
+        # exceeding the firmware's ~40-packet decode queue and silently
+        # dropping audio.
+        now = loop.time()
+        if now - next_send_time > frame_period_s:
+            next_send_time = now
+        next_send_time += frame_period_s
         return True
 
     async with lock_ctx:

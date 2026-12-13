@@ -557,16 +557,131 @@ async def test_stream_re_paces_after_producer_pause(fake_opuslib):
     # Frame 0 fires at start; frame 1 (the first post-pause frame)
     # fires immediately when the producer resumes — those gaps are
     # not what we're guarding here. The pacing assertion is on the
-    # *post-pause batch*: each consecutive pair within frames 1..5
-    # (i.e. intervals at i=2..5) must be paced at least one
-    # ``frame_period_s`` apart, otherwise the post-pause burst is
-    # happening.
+    # *post-pause batch*: frame i must not fire earlier than i - 1
+    # periods after frame 1, otherwise the post-pause burst is
+    # happening. (Measured from frame 1 rather than between neighbours:
+    # a frame that wakes up late is followed by a shorter interval.)
     tolerance = 0.005  # 5 ms scheduling jitter allowance
     for i in range(2, 6):
-        interval = send_times[i] - send_times[i - 1]
-        assert interval >= frame_period_s - tolerance, (
-            f"frame {i} fired only {interval * 1000:.1f} ms after "
-            f"frame {i - 1} (expected >= "
-            f"{(frame_period_s - tolerance) * 1000:.1f} ms); post-pause "
-            "burst detected — pacing not re-anchored to real time"
+        elapsed = send_times[i] - send_times[1]
+        expected = frame_period_s * (i - 1)
+        assert elapsed >= expected - tolerance, (
+            f"frame {i} fired only {elapsed * 1000:.1f} ms after "
+            f"frame 1 (expected >= {(expected - tolerance) * 1000:.1f} ms); "
+            "post-pause burst detected — pacing not re-anchored to real time"
         )
+
+
+# ---------------------------------------------------------------------------
+# Pacing on a virtual clock
+# ---------------------------------------------------------------------------
+
+FRAME_S = DEVICE_FRAME_DURATION_MS / 1000.0
+
+
+class _VirtualClock:
+    """Stands in for ``asyncio`` inside the orchestrator module.
+
+    ``sleep`` advances a fake clock by the requested delay plus
+    ``oversleep`` — a real event loop always wakes up slightly late — so
+    minutes of audio run instantly and with exact timings.
+    """
+
+    def __init__(self, oversleep: float = 0.0) -> None:
+        self.now = 100.0
+        self.oversleep = oversleep
+
+    def time(self) -> float:
+        return self.now
+
+    def get_event_loop(self) -> _VirtualClock:
+        return self
+
+    async def sleep(self, delay: float) -> None:
+        self.now += delay + self.oversleep
+
+
+async def _send_times(
+    monkeypatch,
+    clock: _VirtualClock,
+    script: list[tuple[float, int]],
+) -> list[float]:
+    """Stream ``script`` — (producer pause in seconds, frames) — and return
+    the virtual time at which each frame was sent, relative to the first."""
+    import stackchan_mcp.tts.orchestrator as orchestrator
+
+    monkeypatch.setattr(orchestrator, "asyncio", clock)
+    esp32 = _FakeESP32(connected=True)
+    times: list[float] = []
+
+    async def timed_send(_frame: bytes) -> None:
+        times.append(clock.now)
+
+    esp32.send_audio_frame = timed_send  # type: ignore[assignment]
+
+    async def producer() -> AsyncIterator[bytes]:
+        for pause, frames in script:
+            clock.now += pause
+            yield b"\x01\x00" * (SAMPLES_PER_FRAME * frames)
+
+    await send_pcm_stream(_FakeGateway(esp32), producer())
+    return [t - times[0] for t in times]
+
+
+@pytest.mark.asyncio
+async def test_stream_pacing_does_not_accumulate_oversleep(
+    fake_opuslib, monkeypatch,
+):
+    """Waking up ~1 ms late on every frame must not stretch the stream.
+
+    90 seconds of continuous audio: every frame stays within one
+    oversleep of its ideal time instead of drifting by 1 ms per frame
+    (= 1.5 s by the end).
+    """
+    oversleep = 0.001
+    times = await _send_times(
+        monkeypatch, _VirtualClock(oversleep), [(0.0, 1500)]
+    )
+
+    assert len(times) == 1500
+    for i, t in enumerate(times):
+        assert t == pytest.approx(i * FRAME_S, abs=oversleep + 1e-6)
+
+
+@pytest.mark.asyncio
+async def test_stream_makes_up_for_delay_shorter_than_one_frame(
+    fake_opuslib, monkeypatch,
+):
+    """A chunk arriving 40 ms late does not delay the frames after it."""
+    times = await _send_times(
+        monkeypatch, _VirtualClock(), [(0.0, 2), (FRAME_S + 0.040, 3)]
+    )
+
+    # Frame 1 goes out at 60 ms, so frame 2 is due at 120 ms but its
+    # chunk only arrives at 160 ms. Frame 3 is back on schedule.
+    assert times == pytest.approx([0.0, 0.060, 0.160, 0.180, 0.240])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("oversleep", [0.0, 0.001])
+@pytest.mark.parametrize("pause", [0.061, 0.119, 0.121, 0.130, 0.3, 5.0])
+async def test_stream_never_bursts_after_repeated_pauses(
+    fake_opuslib, monkeypatch, pause, oversleep,
+):
+    """However long the producer pauses, at most one frame is made up.
+
+    Each round is a pause followed by a 50-frame chunk — more than the
+    device's ~40-packet decode queue, so sending the missed frames
+    back-to-back after a long pause would drop audio. Within any stretch
+    of the stream, the number of frames sent may exceed real time by at
+    most the one frame the pacing is allowed to make up.
+    """
+    times = await _send_times(
+        monkeypatch, _VirtualClock(oversleep), [(pause, 50)] * 4
+    )
+
+    assert len(times) == 200
+    for first in range(len(times)):
+        for last in range(first + 1, len(times)):
+            elapsed = times[last] - times[first]
+            assert elapsed >= (last - first - 1) * FRAME_S - 1e-6
