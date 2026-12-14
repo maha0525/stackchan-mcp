@@ -631,7 +631,9 @@ async def test_vad_gate_probe_disabled_by_default_sends_zero_probes(monkeypatch)
     probes: list[dict[str, Any]] = []
     finals: list[dict[str, Any]] = []
 
-    monkeypatch.setattr("stackchan_mcp.esp32_client._VAD_PROBE_FRAME_THRESHOLDS", (2, 4))
+    monkeypatch.setattr("stackchan_mcp.esp32_client._VAD_PROBE_INITIAL_FRAMES", 2)
+    monkeypatch.setattr("stackchan_mcp.esp32_client._VAD_PROBE_STEP_FRAMES", 2)
+    monkeypatch.setattr("stackchan_mcp.esp32_client._VAD_PROBE_MIN_COOLDOWN_S", 0.0)
 
     async def _fake_probe(*args, **kwargs):
         probes.append(kwargs)
@@ -687,7 +689,9 @@ async def test_vad_gate_probe_opt_in_lifecycle_dedup_and_abort(monkeypatch):
     probe_gate = asyncio.Event()
     probe_result = {"matched": False}
 
-    monkeypatch.setattr("stackchan_mcp.esp32_client._VAD_PROBE_FRAME_THRESHOLDS", (2, 4))
+    monkeypatch.setattr("stackchan_mcp.esp32_client._VAD_PROBE_INITIAL_FRAMES", 2)
+    monkeypatch.setattr("stackchan_mcp.esp32_client._VAD_PROBE_STEP_FRAMES", 2)
+    monkeypatch.setattr("stackchan_mcp.esp32_client._VAD_PROBE_MIN_COOLDOWN_S", 0.0)
 
     async def _fake_probe(url, token, frames, **kwargs):
         probes.append({"frames": list(frames), **kwargs})
@@ -777,4 +781,212 @@ async def test_vad_gate_probe_opt_in_lifecycle_dedup_and_abort(monkeypatch):
             assert len(aborts) == 1
             assert aborts[0]["capture_id"] == cid2
     finally:
+        await mgr.stop()
+
+
+@pytest.mark.asyncio
+async def test_vad_gate_rolling_probe_silence_skip_mid_hit_and_trim(monkeypatch):
+    """Rolling probe continues past leading silence, trims matched prefix, and trims unmatched tails."""
+    probes: list[dict[str, Any]] = []
+    finals: list[dict[str, Any]] = []
+
+    monkeypatch.setattr("stackchan_mcp.esp32_client._VAD_PROBE_INITIAL_FRAMES", 4)
+    monkeypatch.setattr("stackchan_mcp.esp32_client._VAD_PROBE_STEP_FRAMES", 4)
+    monkeypatch.setattr("stackchan_mcp.esp32_client._VAD_PROBE_WINDOW_FRAMES", 6)
+    monkeypatch.setattr("stackchan_mcp.esp32_client._VAD_PROBE_SILENCE_KEEP_FRAMES", 2)
+    monkeypatch.setattr("stackchan_mcp.esp32_client._VAD_PROBE_LEAD_MARGIN_FRAMES", 1)
+    monkeypatch.setattr("stackchan_mcp.esp32_client._VAD_PROBE_MIN_COOLDOWN_S", 0.0)
+    monkeypatch.setattr("stackchan_mcp.esp32_client._VAD_FINAL_UNMATCHED_OVERLAP_FRAMES", 3)
+    monkeypatch.setattr("stackchan_mcp.esp32_client._VAD_FINAL_UNMATCHED_MAX_FRAMES", 6)
+
+    probe_responses: list[dict[str, Any]] = [
+        # Capture 1: 2 nonspeech rejects (like capture_id=480), then Probe #3 hits at offset 0.12s (2 frames)!
+        {"matched": False, "nonspeech": True},
+        {"matched": False, "nonspeech": True},
+        {"matched": True, "wake_offset_sec": 0.12},
+        # Capture 2: unmatched continuous livestream -> 3 misses, then listen.stop sends unchecked tail only
+        {"matched": False, "nonspeech": False},
+        {"matched": False, "nonspeech": False},
+        {"matched": False, "nonspeech": False},
+    ]
+
+    async def _fake_probe(url, token, frames, **kwargs):
+        idx = len(probes)
+        probes.append({"frames": list(frames), **kwargs})
+        return dict(probe_responses[idx])
+
+    async def _fake_push(url, token, frames, **kwargs):
+        finals.append({"frames": list(frames), **kwargs})
+        return True
+
+    monkeypatch.setattr("stackchan_mcp.esp32_client.push_audio_probe", _fake_probe)
+    monkeypatch.setattr("stackchan_mcp.esp32_client.push_audio_capture", _fake_push)
+
+    mgr = ESP32Manager()
+    await mgr.start(
+        "127.0.0.1",
+        0,
+        audio_hook_url="http://test/hook",
+        audio_hook_token="tok",
+        audio_hook_probe_enabled=True,
+    )
+    port = mgr._server.sockets[0].getsockname()[1]
+    try:
+        async with websockets.connect(f"ws://127.0.0.1:{port}") as ws:
+            await _complete_handshake(ws)
+
+            # --- Capture 1: Leading silence -> Probe #1 (0..4), Probe #2 (2..8), Probe #3 (6..12) hits! ---
+            await ws.send(json.dumps({"type": "listen", "state": "start", "mode": "vad_gate"}))
+            for _ in range(20):
+                await asyncio.sleep(0.02)
+                if is_vad_gate_recording():
+                    break
+            for i in range(15):
+                await ws.send(bytes([10, i]))
+                await asyncio.sleep(0.01)
+            await ws.send(json.dumps({"type": "listen", "state": "stop"}))
+            for _ in range(30):
+                await asyncio.sleep(0.02)
+                if len(finals) >= 1:
+                    break
+
+            assert len(probes) == 3
+            # Probe #1: frames 0..4 (window_start_ms=0)
+            assert probes[0]["window_start_ms"] == 0
+            assert [f[1] for f in probes[0]["frames"]] == [0, 1, 2, 3]
+            # Probe #2: silence_floor advanced to 4-2=2 -> frames 2..8
+            assert probes[1]["window_start_ms"] == 120
+            assert probes[1]["frames"][0][1] == 2
+            # Probe #3: silence_floor advanced to 8-2=6 -> frames 6..12 -> matched at offset 2f - 1f margin = frame 7!
+            assert probes[2]["window_start_ms"] == 360
+            assert probes[2]["frames"][0][1] == 6
+            # Final trimmed to start at frame 7 (frames 7..14) with trimmed=True!
+            assert finals[0].get("trimmed") is True
+            assert [f[1] for f in finals[0]["frames"]] == list(range(7, 15))
+
+            # --- Capture 2: Unmatched 14-frame capture sends recent unchecked tail ---
+            await ws.send(json.dumps({"type": "listen", "state": "start", "mode": "vad_gate"}))
+            for _ in range(20):
+                await asyncio.sleep(0.02)
+                if is_vad_gate_recording():
+                    break
+            for i in range(14):
+                await ws.send(bytes([20, i]))
+                await asyncio.sleep(0.01)
+            await ws.send(json.dumps({"type": "listen", "state": "stop"}))
+            for _ in range(30):
+                await asyncio.sleep(0.02)
+                if len(finals) >= 2:
+                    break
+
+            assert len(probes) == 6
+            assert finals[1].get("trimmed") is not True
+            assert finals[1].get("window_start_ms", 0) > 0
+            assert finals[1]["frames"][-1][1] == 13
+            assert len(finals[1]["frames"]) < 14
+    finally:
+        await mgr.stop()
+
+
+@pytest.mark.asyncio
+async def test_vad_gate_final_awaits_in_flight_probe_and_preserves_full_audio_on_timeout_or_error(
+    monkeypatch,
+):
+    """P1-1 regression: listen.stop awaits in-flight probe; timeout or None probe never chops raw_frames."""
+    finals: list[dict[str, Any]] = []
+    mode_ref = ["settle_hit"]
+    gate = asyncio.Event()
+
+    monkeypatch.setattr("stackchan_mcp.esp32_client._VAD_PROBE_INITIAL_FRAMES", 4)
+    monkeypatch.setattr("stackchan_mcp.esp32_client._VAD_PROBE_STEP_FRAMES", 20)
+    monkeypatch.setattr("stackchan_mcp.esp32_client._VAD_PROBE_LEAD_MARGIN_FRAMES", 1)
+    monkeypatch.setattr("stackchan_mcp.esp32_client._VAD_PROBE_MIN_COOLDOWN_S", 0.0)
+    monkeypatch.setattr("stackchan_mcp.esp32_client._VAD_FINAL_UNMATCHED_MAX_FRAMES", 4)
+    monkeypatch.setattr("stackchan_mcp.esp32_client._VAD_FINAL_PROBE_WAIT_S", 0.15)
+
+    async def _fake_probe(url, token, frames, **kwargs):
+        if mode_ref[0] == "settle_hit":
+            await asyncio.sleep(0.05)
+            return {"matched": True, "wake_offset_sec": 0.18}
+        if mode_ref[0] == "hang":
+            await gate.wait()
+            return {"matched": True, "wake_offset_sec": 0.06}
+        return None
+
+    async def _fake_push(url, token, frames, **kwargs):
+        finals.append({"frames": list(frames), **kwargs})
+        return True
+
+    monkeypatch.setattr("stackchan_mcp.esp32_client.push_audio_probe", _fake_probe)
+    monkeypatch.setattr("stackchan_mcp.esp32_client.push_audio_capture", _fake_push)
+
+    mgr = ESP32Manager()
+    await mgr.start(
+        "127.0.0.1",
+        0,
+        audio_hook_url="http://test/hook",
+        audio_hook_token="tok",
+        audio_hook_probe_enabled=True,
+    )
+    port = mgr._server.sockets[0].getsockname()[1]
+    try:
+        async with websockets.connect(f"ws://127.0.0.1:{port}") as ws:
+            await _complete_handshake(ws)
+
+            # 1. In-flight probe settles as HIT after listen.stop -> trims at frame 3 - 1 = 2!
+            mode_ref[0] = "settle_hit"
+            await ws.send(json.dumps({"type": "listen", "state": "start", "mode": "vad_gate"}))
+            for _ in range(20):
+                await asyncio.sleep(0.01)
+                if is_vad_gate_recording():
+                    break
+            for i in range(6):
+                await ws.send(bytes([1, i]))
+            await ws.send(json.dumps({"type": "listen", "state": "stop"}))
+            for _ in range(40):
+                await asyncio.sleep(0.02)
+                if len(finals) >= 1:
+                    break
+            assert finals[0].get("trimmed") is True
+            assert [f[1] for f in finals[0]["frames"]] == [2, 3, 4, 5]
+
+            # 2. In-flight probe hangs past _VAD_FINAL_PROBE_WAIT_S -> must NOT chop raw_frames!
+            mode_ref[0] = "hang"
+            await ws.send(json.dumps({"type": "listen", "state": "start", "mode": "vad_gate"}))
+            for _ in range(20):
+                await asyncio.sleep(0.01)
+                if is_vad_gate_recording():
+                    break
+            for i in range(8):
+                await ws.send(bytes([2, i]))
+            await ws.send(json.dumps({"type": "listen", "state": "stop"}))
+            for _ in range(40):
+                await asyncio.sleep(0.02)
+                if len(finals) >= 2:
+                    break
+            gate.set()
+            assert finals[1].get("trimmed") is not True
+            assert "window_start_ms" not in finals[1]
+            assert [f[1] for f in finals[1]["frames"]] == list(range(8))
+
+            # 3. Probe fails (returns None) on 8-frame capture (> MAX_FRAMES=4) -> must NOT chop!
+            mode_ref[0] = "error"
+            await ws.send(json.dumps({"type": "listen", "state": "start", "mode": "vad_gate"}))
+            for _ in range(20):
+                await asyncio.sleep(0.01)
+                if is_vad_gate_recording():
+                    break
+            for i in range(8):
+                await ws.send(bytes([3, i]))
+            await asyncio.sleep(0.05)
+            await ws.send(json.dumps({"type": "listen", "state": "stop"}))
+            for _ in range(40):
+                await asyncio.sleep(0.02)
+                if len(finals) >= 3:
+                    break
+            assert finals[2].get("trimmed") is not True
+            assert "window_start_ms" not in finals[2]
+            assert [f[1] for f in finals[2]["frames"]] == list(range(8))
+    finally:
+        gate.set()
         await mgr.stop()

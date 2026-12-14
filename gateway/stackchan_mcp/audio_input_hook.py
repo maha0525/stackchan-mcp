@@ -353,6 +353,8 @@ async def push_audio_capture(
     listen_mode: str = "",
     capture_id: int | None = None,
     listen_stage: str = "",
+    window_start_ms: int | None = None,
+    trimmed: bool = False,
     timeout_s: float = 10.0,
 ) -> bool:
     """POST a device-driven listen capture to the configured hook URL.
@@ -401,6 +403,10 @@ async def push_audio_capture(
         headers["X-StackChan-Capture-Id"] = str(capture_id)
     if listen_stage:
         headers["X-StackChan-Listen-Stage"] = listen_stage
+    if window_start_ms is not None and window_start_ms > 0:
+        headers["X-StackChan-Window-Start-Ms"] = str(int(window_start_ms))
+    if trimmed:
+        headers["X-StackChan-Trimmed"] = "1"
     if token:
         headers["Authorization"] = f"Bearer {token}"
 
@@ -449,6 +455,7 @@ async def push_audio_probe(
     session_id: str = "",
     listen_mode: str = "vad_gate",
     capture_id: int | None = None,
+    window_start_ms: int | None = None,
     timeout_s: float = 10.0,
 ) -> dict[str, object] | None:
     """POST a mid-utterance Ogg/Opus snapshot as a ``probe`` stage request.
@@ -476,6 +483,8 @@ async def push_audio_probe(
         headers["X-StackChan-Listen-Mode"] = listen_mode
     if capture_id is not None:
         headers["X-StackChan-Capture-Id"] = str(capture_id)
+    if window_start_ms is not None and window_start_ms > 0:
+        headers["X-StackChan-Window-Start-Ms"] = str(int(window_start_ms))
     if token:
         headers["Authorization"] = f"Bearer {token}"
 
