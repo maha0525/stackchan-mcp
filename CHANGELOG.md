@@ -35,6 +35,19 @@ documented-only.
 - `firmware/scripts/Image_Converter`: Pillow 11.3.0 -> 13.0.0 (security
   advisories). The converter already uses `Image.Resampling.LANCZOS`.
 
+## [0.20.0.post2] - 2026-12-14
+
+### Gateway
+
+- Upgrade opt-in `vad_gate` mid-utterance probes (`STACKCHAN_AUDIO_HOOK_PROBE=1`)
+  from two fixed-frame checks to continuous rolling-window probes with post-probe
+  cooldown and generic `nonspeech: true` leading-silence advancement, preventing
+  leading ambient noise or long background audio from exhausting the probe budget.
+- Forward `X-StackChan-Window-Start-Ms` on probes and unchecked tail finals,
+  await in-flight probes on `listen.stop` before pushing `final`, trim matched
+  captures to `wake_offset_sec` (with `X-StackChan-Trimmed: 1`), and keep
+  untrimmed frames if a probe times out or errors.
+
 ## [0.20.0.post1] - 2026-12-12
 
 ### Gateway
@@ -2133,7 +2146,8 @@ uv tool install stackchan-mcp
   alias, so the previous floating pin no longer resolved. ([#47])
 
 
-[Unreleased]: https://github.com/maha0525/stackchan-mcp/compare/gateway-v0.20.0.post1...HEAD
+[Unreleased]: https://github.com/maha0525/stackchan-mcp/compare/gateway-v0.20.0.post2...HEAD
+[0.20.0.post2]: https://github.com/maha0525/stackchan-mcp/compare/gateway-v0.20.0.post1...gateway-v0.20.0.post2
 [0.20.0.post1]: https://github.com/maha0525/stackchan-mcp/compare/v0.20.0...gateway-v0.20.0.post1
 [firmware-v1.18.0-saiverse.1]: https://github.com/maha0525/stackchan-mcp/compare/firmware-v1.18.0...firmware-v1.18.0-saiverse.1
 [0.20.0]: https://github.com/kisaragi-mochi/stackchan-mcp/compare/v0.19.0...v0.20.0

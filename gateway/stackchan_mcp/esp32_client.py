@@ -56,10 +56,25 @@ ToolCall = tuple[str, dict[str, Any]]
 ToolCallResult = tuple[Any, dict[str, Any] | None]
 
 _SET_AVATAR_TOOL = "self.display.set_avatar"
-# Mid-utterance vad_gate probe frame thresholds (60 ms per Opus frame;
-# firmware bursts 18 pre-roll frames on speech onset, so frame 38 is ~1.2 s
-# into live speech and frame 68 is ~3.0 s into live speech).
-_VAD_PROBE_FRAME_THRESHOLDS: tuple[int, ...] = (38, 68)
+# Rolling-window mid-utterance vad_gate probe parameters (60 ms per Opus frame).
+# Firmware bursts 18 pre-roll frames (~1.08 s) on speech onset:
+# - First probe fires at 36 frames (~2.16 s total = ~1.08 s live speech).
+# - While unmatched, probes keep sliding every 30 frames (~1.80 s) with a
+#   84-frame (~5.04 s) rolling window and a 0.6 s post-completion cooldown so
+#   leading silence or ongoing background speech never exhausts the probe
+#   budget or saturates CPU-only hosts.
+# - When the hook reports nonspeech=True (silence/non-speech), older
+#   confirmed-silent frames are skipped (keeping 18 frames = 1.08 s preroll).
+_VAD_FRAME_DURATION_S: float = 0.06
+_VAD_PROBE_INITIAL_FRAMES: int = 36
+_VAD_PROBE_STEP_FRAMES: int = 30
+_VAD_PROBE_WINDOW_FRAMES: int = 84
+_VAD_PROBE_SILENCE_KEEP_FRAMES: int = 18
+_VAD_PROBE_MIN_COOLDOWN_S: float = 0.6
+_VAD_PROBE_LEAD_MARGIN_FRAMES: int = 6
+_VAD_FINAL_UNMATCHED_OVERLAP_FRAMES: int = 40
+_VAD_FINAL_UNMATCHED_MAX_FRAMES: int = 133  # ~7.98 s (fits 8.0 s detector window)
+_VAD_FINAL_PROBE_WAIT_S: float = 5.0
 
 
 @dataclass
@@ -68,10 +83,15 @@ class _VadGateProbeState:
     mode: str
     capture_id: int = 0
     frame_count: int = 0
-    next_threshold_idx: int = 0
+    next_probe_frame: int = _VAD_PROBE_INITIAL_FRAMES
+    silence_floor_frame: int = 0
+    last_probed_end_frame: int = 0
+    last_probe_done_monotonic: float = 0.0
     in_flight: bool = False
     matched: bool = False
+    matched_start_frame: int = 0
     any_probe_sent: bool = False
+    stopped: bool = False
     cancelled: bool = False
     task: asyncio.Task[Any] | None = None
 
@@ -634,24 +654,39 @@ class ESP32Manager:
             probe_state.frame_count += 1
             if (
                 probe_state.cancelled
+                or probe_state.stopped
                 or probe_state.matched
                 or probe_state.in_flight
                 or probe_state.capture_id <= 0
                 or not self._audio_hook_url
             ):
                 return
-            if probe_state.next_threshold_idx >= len(_VAD_PROBE_FRAME_THRESHOLDS):
+            if probe_state.frame_count < probe_state.next_probe_frame:
                 return
-            if probe_state.frame_count < _VAD_PROBE_FRAME_THRESHOLDS[probe_state.next_threshold_idx]:
+            if (
+                probe_state.last_probe_done_monotonic > 0.0
+                and (time.monotonic() - probe_state.last_probe_done_monotonic)
+                < _VAD_PROBE_MIN_COOLDOWN_S
+            ):
                 return
             snapshot = recording_frames_snapshot(probe_state.capture_id)
             if not snapshot:
                 return
-            probe_state.next_threshold_idx += 1
+            win_end = len(snapshot)
+            win_start = max(
+                probe_state.silence_floor_frame,
+                win_end - _VAD_PROBE_WINDOW_FRAMES,
+            )
+            win_start = min(win_start, max(0, win_end - 1))
+            window_frames = snapshot[win_start:win_end]
+            if not window_frames:
+                return
             probe_state.in_flight = True
             probe_state.any_probe_sent = True
 
-            async def _run_probe(frames_copy: list[bytes]) -> None:
+            async def _run_probe(
+                frames_copy: list[bytes], start_idx: int, end_idx: int
+            ) -> None:
                 try:
                     res = await push_audio_probe(
                         self._audio_hook_url,
@@ -660,20 +695,46 @@ class ESP32Manager:
                         session_id=probe_state.session_id,
                         listen_mode=probe_state.mode,
                         capture_id=probe_state.capture_id,
+                        window_start_ms=int(round(start_idx * _VAD_FRAME_DURATION_S * 1000.0)),
                         timeout_s=10.0,
                     )
-                    if (
-                        not probe_state.cancelled
-                        and isinstance(res, dict)
-                        and res.get("matched") is True
-                    ):
-                        probe_state.matched = True
+                    if not probe_state.cancelled and isinstance(res, dict):
+                        if res.get("matched") is True:
+                            probe_state.matched = True
+                            raw_offset = res.get("wake_offset_sec")
+                            offset_sec = (
+                                max(0.0, float(raw_offset))
+                                if isinstance(raw_offset, (int, float))
+                                and not isinstance(raw_offset, bool)
+                                else 0.0
+                            )
+                            offset_frames = int(round(offset_sec / _VAD_FRAME_DURATION_S))
+                            probe_state.matched_start_frame = max(
+                                0,
+                                start_idx
+                                + offset_frames
+                                - _VAD_PROBE_LEAD_MARGIN_FRAMES,
+                            )
+                        else:
+                            probe_state.last_probed_end_frame = max(
+                                probe_state.last_probed_end_frame, end_idx
+                            )
+                            if res.get("nonspeech") is True:
+                                floor = max(0, end_idx - _VAD_PROBE_SILENCE_KEEP_FRAMES)
+                                probe_state.silence_floor_frame = max(
+                                    probe_state.silence_floor_frame, floor
+                                )
                 except asyncio.CancelledError:
                     raise
                 finally:
                     probe_state.in_flight = False
+                    probe_state.last_probe_done_monotonic = time.monotonic()
+                    probe_state.next_probe_frame = max(
+                        probe_state.frame_count + 1,
+                        end_idx + _VAD_PROBE_STEP_FRAMES,
+                    )
 
-            task = asyncio.create_task(_run_probe(snapshot))
+            task = asyncio.create_task(_run_probe(window_frames, win_start, win_end))
             probe_state.task = task
             self._audio_push_tasks.add(task)
             task.add_done_callback(self._audio_push_tasks.discard)
@@ -1160,7 +1221,9 @@ class ESP32Manager:
                             frame_hook = None
                             if mode == "vad_gate" and self._audio_hook_probe_enabled:
                                 probe_state = _VadGateProbeState(
-                                    session_id=session_id, mode=mode
+                                    session_id=session_id,
+                                    mode=mode,
+                                    next_probe_frame=_VAD_PROBE_INITIAL_FRAMES,
                                 )
                                 frame_hook = self._make_vad_probe_hook(probe_state)
                             capture_id = start_recording(
@@ -1218,7 +1281,13 @@ class ESP32Manager:
                         if self._device_driven_session_id == session_id:
                             saved_cid = self._device_driven_capture_id
                             saved_mode = self._device_driven_mode
-                            self._cancel_device_probe(notify_abort=False)
+                            saved_probe_state = self._device_driven_probe_state
+                            self._device_driven_probe_state = None
+                            if saved_probe_state is not None:
+                                # Prevent scheduling new probes while allowing an
+                                # in-flight probe to settle so _push_final can
+                                # reuse its match & trim offset.
+                                saved_probe_state.stopped = True
                             self._device_driven_session_id = None
                             self._device_driven_capture_id = None
                             self._device_driven_mode = ""
@@ -1239,29 +1308,111 @@ class ESP32Manager:
                                 timeout_s = (
                                     30.0 if saved_mode == "vad_gate" else 10.0
                                 )
-                                push_kwargs: dict[str, Any] = {
-                                    "session_id": session_id,
-                                    "timeout_s": timeout_s,
-                                }
-                                if saved_mode:
-                                    push_kwargs["listen_mode"] = saved_mode
-                                if self._audio_hook_probe_enabled:
-                                    if saved_cid is not None:
-                                        push_kwargs["capture_id"] = saved_cid
-                                    push_kwargs["listen_stage"] = "final"
+                                hook_url = self._audio_hook_url
+                                hook_token = self._audio_hook_token
+                                probe_enabled = self._audio_hook_probe_enabled
+
+                                async def _push_final(
+                                    raw_frames: list[bytes] = frames,
+                                    p_state: _VadGateProbeState | None = saved_probe_state,
+                                    cid: int | None = saved_cid,
+                                    mode_s: str = saved_mode,
+                                    sess: str = session_id,
+                                    t_out: float = timeout_s,
+                                ) -> None:
+                                    if (
+                                        p_state is not None
+                                        and not p_state.cancelled
+                                        and p_state.task is not None
+                                        and not p_state.task.done()
+                                    ):
+                                        try:
+                                            await asyncio.wait_for(
+                                                asyncio.shield(p_state.task),
+                                                timeout=_VAD_FINAL_PROBE_WAIT_S,
+                                            )
+                                        except Exception:
+                                            pass
+
+                                    frames_to_send = raw_frames
+                                    push_kwargs: dict[str, Any] = {
+                                        "session_id": sess,
+                                        "timeout_s": t_out,
+                                    }
+                                    if mode_s:
+                                        push_kwargs["listen_mode"] = mode_s
+                                    if probe_enabled:
+                                        if cid is not None:
+                                            push_kwargs["capture_id"] = cid
+                                        push_kwargs["listen_stage"] = "final"
+                                        probe_settled = (
+                                            p_state is None
+                                            or p_state.task is None
+                                            or p_state.task.done()
+                                        )
+                                        if p_state is not None and not p_state.cancelled:
+                                            if p_state.matched and raw_frames:
+                                                start_idx = min(
+                                                    p_state.matched_start_frame,
+                                                    max(0, len(raw_frames) - 1),
+                                                )
+                                                if start_idx > 0:
+                                                    frames_to_send = raw_frames[start_idx:]
+                                                    push_kwargs["trimmed"] = True
+                                            elif (
+                                                probe_settled
+                                                and p_state.any_probe_sent
+                                                and p_state.last_probed_end_frame > 0
+                                                and raw_frames
+                                            ):
+                                                # Unmatched capture with confirmed prior miss:
+                                                # send the unchecked tail (with overlap) so long
+                                                # background captures don't hide a late wake word.
+                                                # If a probe timed out still in-flight or every
+                                                # probe failed (last_probed_end_frame == 0), keep
+                                                # raw_frames untrimmed so the hook can safely join
+                                                # or detect from frame 0 without chopping speech.
+                                                tail_start = max(
+                                                    p_state.silence_floor_frame,
+                                                    p_state.last_probed_end_frame
+                                                    - _VAD_FINAL_UNMATCHED_OVERLAP_FRAMES,
+                                                )
+                                                if (
+                                                    len(raw_frames) - tail_start
+                                                    > _VAD_FINAL_UNMATCHED_MAX_FRAMES
+                                                ):
+                                                    tail_start = max(
+                                                        tail_start,
+                                                        len(raw_frames)
+                                                        - _VAD_FINAL_UNMATCHED_MAX_FRAMES,
+                                                    )
+                                                tail_start = min(
+                                                    tail_start,
+                                                    max(0, len(raw_frames) - 1),
+                                                )
+                                                if tail_start > 0:
+                                                    frames_to_send = raw_frames[tail_start:]
+                                                    push_kwargs["window_start_ms"] = int(
+                                                        round(
+                                                            tail_start
+                                                            * _VAD_FRAME_DURATION_S
+                                                            * 1000.0
+                                                        )
+                                                    )
+
+                                    await push_audio_capture(
+                                        hook_url,
+                                        hook_token,
+                                        frames_to_send,
+                                        **push_kwargs,
+                                    )
+
                                 # Push asynchronously so the WebSocket read
                                 # loop is not blocked by the HTTP POST
                                 # round-trip. Keep a strong reference until
                                 # done so Python 3.11+ GC cannot collect
                                 # long-running (30 s vad_gate) push tasks.
-                                push_task = asyncio.create_task(
-                                    push_audio_capture(
-                                        self._audio_hook_url,
-                                        self._audio_hook_token,
-                                        frames,
-                                        **push_kwargs,
-                                    )
-                                )
+                                push_task = asyncio.create_task(_push_final())
                                 self._audio_push_tasks.add(push_task)
                                 push_task.add_done_callback(
                                     self._audio_push_tasks.discard
